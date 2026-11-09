@@ -1,0 +1,27 @@
+{
+  "readers": {
+    "argon": {
+      "protocol": "gemini-interactions",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-4-argon",
+      "effort": "medium",
+      "api_key_file": "~/.config/reader-testing/gemini.key",
+      "proxy": ""
+    },
+    "claude": {
+      "protocol": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "effort": "xhigh",
+      "cache_ttl": "1h",
+      "api_key_file": "~/.config/reader-testing/anthropic.key"
+    },
+    "gpt": {
+      "protocol": "openai-responses",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-6-astra",
+      "effort": "high",
+      "api_key_file": "~/.config/reader-testing/openai.key"
+    }
+  }
+}

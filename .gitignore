@@ -1,0 +1,8 @@
+reader-testing.json
+*.key
+__pycache__/
+conv_*.json
+reply_*.md
+argon_images/
+out/
+units.json
