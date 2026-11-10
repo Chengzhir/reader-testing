@@ -60,6 +60,17 @@ class StreamTest(unittest.TestCase):
             with mock.patch.object(models, "_post", return_value=sse()), self.assertRaises(models.Retryable):
                 models.call(entry(protocol), [("读", False)], None)
 
+    def test_an_answer_stopped_at_the_output_limit_is_reported_and_not_returned(self) -> None:
+        limits: dict[WireProtocol, list[Event]] = {
+            "openai-responses": [{"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}],
+            "gemini-interactions": [{"event_type": "interaction.completed", "interaction": {"status": "incomplete"}}],
+            "gemini-generate": [{"candidates": [{"finishReason": "MAX_TOKENS"}]}],
+            "anthropic": [{"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, {"type": "message_stop"}],
+        }
+        for protocol, events in limits.items():
+            with mock.patch.object(models, "_post", return_value=sse(*events)), self.assertRaises(models.Truncated):
+                models.call(entry(protocol), [("读", False)], None)
+
     def test_a_bare_json_error_line_from_google_fails_the_exchange_with_its_message(self) -> None:
         body = (b'data: {"event_type": "interaction.created", "interaction": {"id": "i"}}\n\n'
                 b'{"error":{"message":"Request blocked due to copyright/recitation content.","code":"recitation"}}\n')

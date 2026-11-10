@@ -23,6 +23,13 @@ class Retryable(Exception):
     """The exchange failed in a way the same request can get past: the connection, a gateway, a cut stream."""
 
 
+class Truncated(RuntimeError):
+    """The model stopped at the output limit, most often with its thinking; the same request tends to stop there again."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"回答在输出上限处中断（{detail}），没有得到完整的回答。思考用掉了大部分输出时，用 --effort 调低推理强度后重发。")
+
+
 @dataclass(frozen=True, slots=True)
 class Citation:
     """A source the model cited; end is the character offset into Reply.text where the cited passage ends."""
@@ -113,7 +120,9 @@ def _read_responses(events: Iterable[Event]) -> Reply:
                 parts.cite(part, note, note.get("end_index"))
             case {"type": "response.output_item.added", "item": {"type": "web_search_call"}}:
                 searches += 1
-            case {"type": "response.completed" | "response.incomplete", "response": response}:
+            case {"type": "response.incomplete", "response": response}:
+                raise Truncated(json.dumps(response.get("incomplete_details") or {}, ensure_ascii=False))
+            case {"type": "response.completed", "response": response}:
                 text, citations = parts.assemble()
                 return Reply(text, response.get("usage") or {}, searches=searches, citations=citations)
             case {"type": "response.failed", "response": response}:
@@ -147,6 +156,8 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
                         parts.cite(ev.get("index"), note, note.get("end_index"))
             case {"event_type": "interaction.completed", "interaction": {"status": "failed" | "cancelled" as status}}:
                 raise Retryable(f"interaction {status}")
+            case {"event_type": "interaction.completed", "interaction": {"status": "incomplete" | "requires_continuation" as status}}:
+                raise Truncated(f"interaction {status}")
             case {"event_type": "interaction.completed", "interaction": interaction}:
                 text, citations = parts.assemble()
                 return Reply(text, interaction.get("usage") or {}, interaction_id=interaction.get("id", interaction_id), searches=searches, citations=citations)
@@ -178,6 +189,8 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
                 usage |= ev.get("usage") or {}
                 stop = delta.get("stop_reason") or stop
                 details = delta.get("stop_details") or ev.get("stop_details") or details
+            case {"type": "message_stop"} if stop == "max_tokens":
+                raise Truncated("stop_reason max_tokens")
             case {"type": "message_stop"}:
                 refusal = ((details or {}).get("category") or "unnamed") if stop == "refusal" else None
                 text, citations = parts.assemble()
@@ -217,7 +230,9 @@ def _read_generate(events: Iterable[Event]) -> Reply:
             finish = reason or finish
     if finish is None:
         raise Retryable("stream ended before finishReason")
-    if finish not in ("STOP", "MAX_TOKENS"):
+    if finish == "MAX_TOKENS":
+        raise Truncated("finishReason MAX_TOKENS")
+    if finish != "STOP":
         raise Retryable(f"finishReason {finish}")
     for support in supports:
         indices: list[int] = support.get("groundingChunkIndices") or []
