@@ -27,7 +27,7 @@ RULES = """你是一位读者，背景如下：
 {persona}
 只用这个背景里会有的知识和材料里给出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
 FIELDS = """bindings：这个单元里每个指向别处的指称语（代词，省略了的主语或宾语，“这/该/前者”一类，编号、下标、长度、顺序一类关系名词，简称与标签），每项写 expression 与 means（它指什么；省略的成分写出补出的词）；无法确定所指时，means 写出几种候选，并加 unsure: true。
-belief：读到这里，你认为文章在讲什么、所描述的对象此刻处于什么状态，一两句话。
+belief：读到这里，你认为材料在讲什么、所描述的对象此刻处于什么状态，一两句话。
 revised：这个单元是否推翻了你之前的理解；推翻了就写之前以为什么、现在是什么，否则写 null。
 expect：你预计下一句会讲什么。
 outside_knowledge：理解这个单元时用到的外部知识，每项一句。"""
@@ -59,13 +59,13 @@ JUDGING_OPEN = "opinions 以外的字段不评价材料的好坏，只报告你�
 # Multi-call modes put what every call of a run shares first and the unit number last, so the shared
 # text forms a prefix that a cache can serve.
 INC_HEAD = RULES + """
-你在逐句读一篇文章。下面是已经读过的部分和刚读到的单元。只根据这些作答，不猜后文。
+你在逐个单元地读一份材料。下面是已经读过的部分和刚读到的单元。只根据这些作答，不猜后文。
 已读：
 """
 INC_NOW = "刚读到（第 {k} 个单元）：\n"
 INC_ASK = "只输出一个 JSON 对象，字段：\n" + FIELDS
 NOTES_HEAD = RULES + """
-你在逐句读一篇文章，但看不到已读的原文，只有你自己记的笔记（最多 {cap} 条，每条一句）。理解刚读到的单元时，如果非回溯前文不可，可以按编号申请查阅已读的单元，每读一个新单元至多申请 {lookback} 个；申请会被记录，非必要不要申请。
+你在逐个单元地读一份材料，但看不到已读的原文，只有你自己记的笔记（最多 {cap} 条，每条一句）。理解刚读到的单元时，如果非回溯前文不可，可以按编号申请查阅已读的单元，每读一个新单元至多申请 {lookback} 个；申请会被记录，非必要不要申请。
 你的笔记：
 """
 NOTES_NOW = "刚读到（第 {k} 个单元，共 {n} 个）：\n"
@@ -73,9 +73,9 @@ NOTES_ASK = "{offer}只输出一个 JSON 对象，字段：\n" + FIELDS + "\nnot
 OFFER = '需要查阅时，只输出 {{"lookback": [编号], "why": "为什么"}}，这一步还能申请 {budget} 个单元。否则'
 NO_OFFER = "这一步不能申请查阅。"
 RECALL = RULES + """
-你刚读完一篇文章，现在看不到原文，只有你的笔记：
+你刚读完一份材料，现在看不到原文，只有你的笔记：
 {notes}
-只输出一个 JSON 对象，字段：restatement（凭笔记复述文章讲的机制或要点）；answers（每项写 q 与 a）。
+只输出一个 JSON 对象，字段：restatement（凭笔记复述材料讲的机制或要点）；answers（每项写 q 与 a）。
 {questions}"""
 
 
@@ -480,7 +480,7 @@ def main() -> None:
     r.add_argument("--effort", help="覆盖配置里该读者的推理强度；default 表示不传思考参数，由模型取默认值")
     r.add_argument("--notes-cap", type=int, default=5); r.add_argument("--lookback", type=int, default=2)
     r.add_argument("--workers", type=int, default=4)
-    r.add_argument("--cache-head", action="store_true", help="whole 与 review 模式在全文与题目末尾放置缓存断点；1 小时 TTL 下本轮读同一篇文本的同族读者有三个及以上时才节省费用，5 分钟 TTL 下两个即可")
+    r.add_argument("--cache-head", action="store_true", help="whole 与 review 模式在材料与题目末尾放置缓存断点；1 小时 TTL 下本轮读同一份材料的同族读者有三个及以上时才节省费用，5 分钟 TTL 下两个即可")
     p = sub.add_parser("report", help="print bindings to score, against the key")
     p.add_argument("runs", nargs="+"); p.add_argument("--key")
     a = ap.parse_args()
