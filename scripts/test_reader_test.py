@@ -28,8 +28,8 @@ def capture(protocol, segments, **extra):
     return sent
 
 # A reader reply that quotes HTML without escaping the quotes, as argon did on the PR texts with class="slider round".
-BROKEN = '{"bindings": [{"expression": "the slider", "means": "<span class="slider round"></span>", "confidence": 1.0}]}'
-FIXED = '{"bindings": [{"expression": "the slider", "means": "<span class=\\"slider round\\"></span>", "confidence": 1.0}]}'
+BROKEN = '{"bindings": [{"expression": "the slider", "means": "<span class="slider round"></span>"}]}'
+FIXED = '{"bindings": [{"expression": "the slider", "means": "<span class=\\"slider round\\"></span>"}]}'
 
 
 class AskJsonTest(unittest.TestCase):
@@ -40,7 +40,7 @@ class AskJsonTest(unittest.TestCase):
 
         def fake_ask(kind, segments):
             prompts.append(list(segments))
-            return next(replies), [{"prompt_tokens": 10}]
+            return next(replies), [{"prompt_tokens": 10}], None
 
         with mock.patch.object(reader_test, "ask", fake_ask):
             reply, usage = reader_test.ask_json("argon", [("读这个单元", True)])
@@ -52,8 +52,59 @@ class AskJsonTest(unittest.TestCase):
         self.assertEqual(usage, [{"prompt_tokens": 10}, {"prompt_tokens": 10}])
 
     def test_gives_up_with_raw_after_the_last_attempt(self):
-        with mock.patch.object(reader_test, "ask", lambda kind, segments: (BROKEN, [])):
+        with mock.patch.object(reader_test, "ask", lambda kind, segments: (BROKEN, [], None)):
             self.assertEqual(reader_test.ask_json("argon", [("读这个单元", False)], attempts=2)[0], {"raw": BROKEN})
+
+
+CLAUDE = {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k", "effort": "xhigh"}
+
+
+class RefusalTest(unittest.TestCase):
+    def ask_with(self, first, second):
+        calls = []
+
+        def call(entry, segments, effort):
+            calls.append("configured")
+            return first
+
+        def call_at_defaults(entry, segments):
+            calls.append("defaults")
+            return second
+
+        with mock.patch.object(reader_test, "reader_entry", lambda name: CLAUDE), \
+             mock.patch.object(models, "call", call), mock.patch.object(models, "call_at_defaults", call_at_defaults):
+            reply, usage = reader_test.ask_json("claude", [("读这个单元", False)])
+        return reply, calls
+
+    def test_a_declined_request_is_sent_once_more_without_thinking_and_effort_and_noted(self):
+        reply, calls = self.ask_with(("", {}, "reasoning_extraction"), ('{"answers": []}', {}, None))
+        self.assertEqual(calls, ["configured", "defaults"])
+        self.assertEqual(reply, {"answers": [], "refusal": {"category": "reasoning_extraction", "refused_again": False}})
+
+    def test_a_second_refusal_ends_the_step_without_resending_the_same_request(self):
+        reply, calls = self.ask_with(("", {}, "reasoning_extraction"), ("", {}, "reasoning_extraction"))
+        self.assertEqual(calls, ["configured", "defaults"])
+        self.assertEqual(reply["raw"], "refusal")
+        self.assertTrue(reply["refusal"]["refused_again"])
+
+    def test_the_category_comes_from_stop_details_and_the_fallback_drops_both_settings(self):
+        sent = []
+
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_post(entry, url, headers, body, timeout):
+            sent.append(body)
+            event = {"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "reasoning_extraction"}}}
+            return Response(b"data: " + json.dumps(event).encode() + b"\n\n")
+
+        with mock.patch.object(models, "_post", fake_post):
+            self.assertEqual(models.call(CLAUDE, [("读", False)], "xhigh")[2], "reasoning_extraction")
+            models.call_at_defaults(CLAUDE, [("读", False)])
+        self.assertEqual((sent[0]["thinking"], sent[0]["output_config"]), ({"type": "adaptive"}, {"effort": "xhigh"}))
+        self.assertNotIn("thinking", sent[1])
+        self.assertNotIn("output_config", sent[1])
 
 
 UNITS = ["第一句。", "第二句。", "第三句。", "第四句。", "第五句。"]
@@ -123,6 +174,19 @@ class OpenQuestionTest(unittest.TestCase):
         self.assertNotIn("单元编号", prompt)
         self.assertIn(reader_test.JUDGING_OPEN, prompt)
         self.assertNotIn("opinions", reader_test.recall_prompt("甲", ["槽按下标排列"], {}))
+
+    def test_review_reader_answers_only_the_questions_with_the_persona_last(self):
+        head, tail = reader_test.review_prompt(UNITS, "甲", OPEN_KEY, False)
+        for field in ("restatement", "bindings", "reread", "outside_knowledge"):
+            self.assertNotIn(field, head[0] + tail[0])
+        self.assertIn("槽的编号是什么？", head[0])
+        self.assertIn("最后输出 opinions", head[0])
+        self.assertTrue(tail[0].startswith("你的读者背景如下：\n甲"))
+        self.assertEqual(head[0], reader_test.review_prompt(UNITS, "乙", OPEN_KEY, False)[0][0])
+
+    def test_a_reader_prompt_from_the_config_follows_the_persona(self):
+        self.assertEqual(reader_test.with_reader_prompt("甲", {"prompt": " 用自己的口吻。\n"}), "甲\n用自己的口吻。")
+        self.assertEqual(reader_test.with_reader_prompt("甲", {}), "甲")
 
     def test_report_lists_every_reader_under_its_question(self):
         runs = [("out/a/whole-argon.json", {"steps": [{"k": "all", "reply": {"opinions": [{"n": 1, "a": "想问 flip 要不要关"}]}}]}),

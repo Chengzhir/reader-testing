@@ -11,7 +11,7 @@ END, CLOSE = "。！？!?", "”’」』）)\"'"
 RULES = """你是一位读者，背景如下：
 {persona}
 只用这个背景里会有的知识和文中写出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
-FIELDS = """bindings：这个单元里每个指向别处的指称语（代词，省略了的主语或宾语，“这/该/前者”一类，编号、下标、长度、顺序一类关系名词，简称与标签），每项写 expression、means（它指什么；省略的成分写出补出的词）与 confidence（0 到 1 的数）；拿不准时 means 写出几种候选。
+FIELDS = """bindings：这个单元里每个指向别处的指称语（代词，省略了的主语或宾语，“这/该/前者”一类，编号、下标、长度、顺序一类关系名词，简称与标签），每项写 expression 与 means（它指什么；省略的成分写出补出的词）；拿不准指的是什么时，means 写出几种候选，并加 unsure: true。
 belief：读到这里，你认为文章在讲什么、所描述的对象此刻处于什么状态，一两句话。
 revised：这个单元是否推翻了你之前的理解；推翻了就写之前以为什么、现在是什么，否则写 null。
 expect：你预计下一句会讲什么。
@@ -19,13 +19,25 @@ outside_knowledge：理解这个单元时用到的文外知识，每项一句。
 WHOLE_HEAD = """下面是一篇文字的全文，每个单元前标了编号：
 {text}
 
-读完后只输出一个 JSON 对象，字段：restatement（用自己的话按顺序复述全文讲的机制或要点）；bindings（全文所有指向别处的指称语，每项写 unit、expression、means、confidence，confidence 是 0 到 1 的数）；reread（你读的时候需要回头看的地方，每项写 unit 与 why）；outside_knowledge（每项写 unit 与 fact）；answers（每项写 q 与 a）。
+读完后只输出一个 JSON 对象，字段：restatement（用自己的话按顺序复述全文讲的机制或要点）；bindings（全文所有指向别处的指称语，每项写 unit、expression、means；拿不准指的是什么时，means 写出几种候选，并加 unsure: true）；reread（你读的时候需要回头看的地方，每项写 unit 与 why）；outside_knowledge（每项写 unit 与 fact）；answers（每项写 q 与 a）。
 {questions}
 
 """
 WHOLE_PERSONA = """你的读者背景如下：
 {persona}
 只用这个背景里会有的知识和文中写出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
+# Readers who judge the content answer questions only: filling the comprehension fields first took most of a
+# reader's output and left the opinions thin.
+REVIEW_HEAD = """下面是一篇文字的全文，每个单元前标了编号：
+{text}
+
+读完后只输出一个 JSON 对象，字段：answers（每项写 q 与 a）。
+{questions}
+
+"""
+REVIEW_PERSONA = """你的读者背景如下：
+{persona}
+所有问题都按你自己的知识、立场与目的回答。"""
 JUDGING = "不评价文章写得好不好，只报告你此刻的理解。"
 JUDGING_OPEN = "opinions 以外的字段不评价文章写得好不好，只报告你此刻的理解；opinions 以你自己的知识、立场与目的为准回答。"
 # Multi-call modes put what every call of a run shares first and the unit number last, so the shared
@@ -118,18 +130,22 @@ joined = models.joined
 
 
 def ask(name, segments):
-    """Return the reply text and the usage of every billed call it took."""
+    """Return the reply text, the usage of every billed call it took, and a note on a refusal or None."""
     entry = reader_entry(name)
     effort = entry.get("effort", "medium")
     usages = []
     for attempt in range(3):
         try:
-            text, usage, refused = models.call(entry, segments, effort)
+            text, usage, refusal = models.call(entry, segments, effort)
             usages.append(usage)
-            if refused and entry["protocol"] == "anthropic":
-                text, usage, refused = models.call_without_thinking(entry, segments, effort)
-                usages.append(usage)
-            return ('{"raw": "refusal"}' if refused else text), usages
+            if not refusal:
+                return text, usages, None
+            # Anthropic advises changing a declined request, not resending it; the change is to drop the
+            # thinking and effort settings, under which a declined reading report has gone through.
+            text, usage, again = models.call_at_defaults(entry, segments)
+            usages.append(usage)
+            note = {"category": refusal, "refused_again": bool(again)}
+            return ('{"raw": "refusal"}' if again else text), usages, note
         except Exception as e:
             if attempt == 2:
                 raise SystemExit(f"{name} 请求失败：{e}")
@@ -148,10 +164,13 @@ def ask_json(kind, segments, attempts=3):
     # Readers quote HTML such as class="slider round" without escaping the quotes, which loses the whole step.
     segments, usages = list(segments), []
     for attempt in range(attempts):
-        reply, used = ask(kind, segments)
+        reply, used, refusal = ask(kind, segments)
         usages += used
         parsed = parse(reply)
-        if "raw" not in parsed or parsed.get("raw") == "refusal" or attempt == attempts - 1:
+        if refusal:
+            parsed["refusal"] = refusal
+        # A reply that followed a refusal is kept as it is: asking again would send the declined request.
+        if "raw" not in parsed or refusal or attempt == attempts - 1:
             return parsed, usages
         m = re.search(r"\{.*\}", reply, re.S)
         try:
@@ -161,15 +180,6 @@ def ask_json(kind, segments, attempts=3):
             problem = f"第 {e.pos} 个字符处：{e.msg}"
         # Appended as a new segment so the cached prefix of the retry stays identical.
         segments = segments + [(f"\n\n同一个请求上一次得到的回复不是合法的 JSON（{problem}）。字符串里的双引号要写成 \\\"。只输出一个合法的 JSON 对象。", False)]
-
-
-def confidence(value):
-    # Readers sometimes answer with a word instead of the number the prompt asks for.
-    words = {"high": 0.9, "medium": 0.6, "low": 0.3, "高": 0.9, "中": 0.6, "低": 0.3}
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return words.get(str(value).strip().lower(), 0.0)
 
 
 def numbered(units, ks):
@@ -199,6 +209,17 @@ def whole_prompt(units, persona, key, cache_head):
     return [(head, cache_head), (WHOLE_PERSONA.format(persona=persona, judging=judging(key)), False)]
 
 
+def review_prompt(units, persona, key, cache_head):
+    head = REVIEW_HEAD.format(text=numbered(units, range(1, len(units) + 1)), questions=questions(key) + open_questions(key))
+    return [(head, cache_head), (REVIEW_PERSONA.format(persona=persona), False)]
+
+
+def with_reader_prompt(persona, entry):
+    # A reader's own addition, for a habit of one model family that a shared prompt would impose on the others.
+    extra = entry.get("prompt")
+    return f"{persona}\n{extra.strip()}" if isinstance(extra, str) and extra.strip() else persona
+
+
 def incremental_prompt(units, persona, k):
     # One segment per read unit, so step k+1 finds the entry step k wrote at unit k-1 (Claude looks back 20 blocks).
     before = [(f"[{i}] {units[i - 1]}\n", i == k - 1) for i in range(1, k)] or [("（无）\n", False)]
@@ -219,13 +240,14 @@ def recall_prompt(persona, notes, key):
 
 def run(a):
     units = json.loads(Path(a.units).read_text(encoding="utf-8"))
-    persona = Path(a.persona).read_text(encoding="utf-8").strip()
+    persona = with_reader_prompt(Path(a.persona).read_text(encoding="utf-8").strip(), reader_entry(a.reader))
     key = json.loads(Path(a.key).read_text(encoding="utf-8")) if a.key else {}
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     n, steps = len(units), []
-    if a.mode == "whole":
-        reply, usage = ask_json(a.reader, whole_prompt(units, persona, key, a.cache_head))
+    if a.mode in ("whole", "review"):
+        prompt = whole_prompt if a.mode == "whole" else review_prompt
+        reply, usage = ask_json(a.reader, prompt(units, persona, key, a.cache_head))
         steps.append({"k": "all", "reply": reply, "usage": usage})
     elif a.mode == "incremental":
         def one(k):
@@ -295,13 +317,18 @@ def report(a):
         print(usage_line(run["steps"]))
         for s in run["steps"]:
             r, k = s["reply"], s["k"]
+            if r.get("refusal"):
+                n = r["refusal"]
+                print(f"[{k}] declined by Anthropic's classifier ({n['category']}); retried without the thinking and effort settings: "
+                      + ("declined again" if n["refused_again"] else "answered"))
             if "raw" in r:
-                print(f"[{k}] reply was not JSON: {r['raw'][:160]!r}")
+                if not r.get("refusal"):
+                    print(f"[{k}] reply was not JSON: {r['raw'][:160]!r}")
                 continue
             for b in r.get("bindings", []):
                 u = b.get("unit", k)
                 exp = [x for x in want.get(u, []) if x["expression"] in str(b.get("expression", ""))]
-                flag = "low " if confidence(b.get("confidence")) < 0.7 else ""
+                flag = "unsure " if str(b.get("unsure", "")).lower() in ("true", "1", "yes") else ""
                 if exp or flag:
                     print(f"[{u}] {flag}{b.get('expression')} -> {b.get('means')} | key: {exp[0]['means'] if exp else '-'}")
             if r.get("revised"):
@@ -313,7 +340,8 @@ def report(a):
             for x in r.get("reread", []):
                 print(f"[{x.get('unit')}] reread: {x.get('why')}")
             if k in ("all", "recall"):
-                print(f"[{k}] restatement: {r.get('restatement')}")
+                if "restatement" in r:
+                    print(f"[{k}] restatement: {r['restatement']}")
                 for ans in r.get("answers", []):
                     print(f"[{k}] Q: {ans.get('q')} A: {ans.get('a')}")
     if key.get("open_questions"):
@@ -329,12 +357,12 @@ def main():
     s.add_argument("text"); s.add_argument("--out", required=True)
     r = sub.add_parser("run", help="run one reader over units.json")
     r.add_argument("--units", required=True); r.add_argument("--persona", required=True); r.add_argument("--key")
-    r.add_argument("--mode", choices=["whole", "incremental", "notes"], required=True)
+    r.add_argument("--mode", choices=["whole", "incremental", "notes", "review"], required=True)
     r.add_argument("--reader", required=True, help="配置文件 readers 里的读者名"); r.add_argument("--out", required=True)
     r.add_argument("--config", help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json")
     r.add_argument("--notes-cap", type=int, default=5); r.add_argument("--lookback", type=int, default=2)
     r.add_argument("--workers", type=int, default=4)
-    r.add_argument("--cache-head", action="store_true", help="whole 模式在全文与题目末尾放缓存断点；1 小时 TTL 下本轮要有三个以上同族读者读同一篇才省，5 分钟 TTL 下两个就省")
+    r.add_argument("--cache-head", action="store_true", help="whole 与 review 模式在全文与题目末尾放缓存断点；1 小时 TTL 下本轮要有三个以上同族读者读同一篇才省，5 分钟 TTL 下两个就省")
     p = sub.add_parser("report", help="print bindings to score, against the key")
     p.add_argument("runs", nargs="+"); p.add_argument("--key")
     a = ap.parse_args()

@@ -49,10 +49,15 @@ def text_part(text, protocol, role="user"):
 
 
 def interactions_body(entry, conv, effort, search):
-    last = conv[-1]
-    content = [text_part(last["text"], entry["protocol"])] + [image_part(p, entry["protocol"]) for p in last.get("images", [])]
+    def content(m):
+        return [text_part(m["text"], entry["protocol"])] + [image_part(p, entry["protocol"]) for p in m.get("images", [])]
     previous = next((m.get("interaction_id") for m in reversed(conv[:-1]) if m["role"] == "assistant"), None)
-    body = {"model": entry["model"], "input": content, "generation_config": {"thinking_level": effort},
+    if previous or len(conv) == 1:
+        payload = content(conv[-1])
+    else:
+        # A conversation begun without a stored interaction (an older conv file) is sent whole, as steps.
+        payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m)} for m in conv]
+    body = {"model": entry["model"], "input": payload, "generation_config": {"thinking_level": effort},
             "store": True, "stream": True}
     if previous:
         body["previous_interaction_id"] = previous

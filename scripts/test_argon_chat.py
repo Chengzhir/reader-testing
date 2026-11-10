@@ -38,6 +38,15 @@ class InteractionsTest(unittest.TestCase):
         self.assertEqual(body["previous_interaction_id"], "v1_a")
         self.assertNotIn("tools", body)
 
+    def test_a_conversation_without_a_stored_interaction_is_sent_whole(self):
+        # conv files written before replies carried an interaction id would otherwise lose their history.
+        conv = [{"role": "user", "text": "q1"}, {"role": "assistant", "text": "a1"}, {"role": "user", "text": "q2"}]
+        body = argon_chat.interactions_body(GEMINI, conv, "high", False)
+        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q1"}]},
+                                         {"type": "model_output", "content": [{"type": "text", "text": "a1"}]},
+                                         {"type": "user_input", "content": [{"type": "text", "text": "q2"}]}])
+        self.assertNotIn("previous_interaction_id", body)
+
     def test_other_protocols_resend_the_whole_history(self):
         conv = [{"role": "user", "text": "q1"}, {"role": "assistant", "text": "a1"}, {"role": "user", "text": "q2"}]
         body = argon_chat.history_body({"protocol": "openai-responses", "model": "m"}, conv, "high")

@@ -2,8 +2,9 @@
 generations: a relay may close a request that has sent no bytes for a couple of minutes, and a model that
 thinks for longer sends none until it starts answering when the request is not streamed.
 
-call(entry, segments, effort) returns (text, usage, refused). segments are (text, cached) pairs; cached marks
+call(entry, segments, effort) returns (text, usage, refusal). segments are (text, cached) pairs; cached marks
 the end of a prefix that later calls of the same run reread, which only the Anthropic protocol can act on.
+refusal is None, or the category Anthropic's classifier gave when it declined the request.
 """
 import json
 import urllib.request
@@ -63,16 +64,16 @@ def _interactions(entry, segments, effort, timeout):
     return "".join(text), usage, False
 
 
-def _anthropic(entry, segments, effort, timeout, thinking=True):
+def _anthropic(entry, segments, effort, timeout, configured=True):
     cache = entry.get("cache_ttl")
     marker = {"type": "ephemeral", **({"ttl": "1h"} if cache == "1h" else {})} if cache in ("5m", "1h") else None
     blocks = [{"type": "text", "text": text, **({"cache_control": marker} if cached and marker else {})} for text, cached in segments]
     url = entry["base_url"].rstrip("/") + "/messages"
     body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True,
             "messages": [{"role": "user", "content": blocks}]}
-    if thinking:
+    if configured:
         body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-    text, usage, stop = [], {}, None
+    text, usage, stop, details = [], {}, None, None
     with _post(entry, url, {"x-api-key": entry["api_key"], "anthropic-version": "2023-06-01"}, body, timeout) as r:
         for ev in _events(r):
             kind = ev.get("type")
@@ -82,10 +83,13 @@ def _anthropic(entry, segments, effort, timeout, thinking=True):
                 usage |= ev["message"].get("usage") or {}
             elif kind == "message_delta":
                 usage |= ev.get("usage") or {}
-                stop = (ev.get("delta") or {}).get("stop_reason") or stop
+                delta = ev.get("delta") or {}
+                stop = delta.get("stop_reason") or stop
+                details = delta.get("stop_details") or ev.get("stop_details") or details
             elif kind == "error":
                 raise RuntimeError(json.dumps(ev.get("error", ev), ensure_ascii=False))
-    return "".join(text), usage, stop == "refusal"
+    refusal = ((details or {}).get("category") or "unnamed") if stop == "refusal" else None
+    return "".join(text), usage, refusal
 
 
 CALLS = {"openai-responses": _responses, "gemini-interactions": _interactions, "anthropic": _anthropic}
@@ -95,6 +99,6 @@ def call(entry, segments, effort, timeout=1800):
     return CALLS[entry["protocol"]](entry, segments, effort, timeout)
 
 
-def call_without_thinking(entry, segments, effort, timeout=1800):
-    # A refused Anthropic request is retried once without thinking; the other protocols have no such switch.
-    return _anthropic(entry, segments, effort, timeout, thinking=False)
+def call_at_defaults(entry, segments, timeout=1800):
+    # Without the thinking and effort fields the model runs at its own defaults; it may still think.
+    return _anthropic(entry, segments, None, timeout, configured=False)
