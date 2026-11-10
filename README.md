@@ -10,14 +10,14 @@
 
 ## 安装
 
-把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。读者测试、文风审读与征询意见的脚本只用 Python 标准库，需要 Python 3.15 或更新的版本：脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式。生成 OAuth 凭据的 `google_oauth.py` 另需 Google 的 google-auth-oauthlib，见“配置读者模型”一节。
+把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。读者测试、文风审读与征询意见的脚本需要 Python 3.15 或更新的版本（脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式），经三家的官方 SDK 调用模型：anthropic、openai 与 google-genai。脚本开头按 PEP 723 声明了依赖，用 `uv run` 运行时 uv 自动准备；不用 uv 时，先执行 `pip install anthropic openai google-genai`。生成 OAuth 凭据的 `google_oauth.py` 另需 Google 的 google-auth-oauthlib，见“配置读者模型”一节。
 
 ## 配置读者模型
 
 复制 `reader-testing.example.json` 为 `reader-testing.json`，按自己可用的模型填写。每个读者写一个条目：
 
 - 使用官方接口时，`base_url` 用示例文件里的地址，`api_key` 填在对应平台（Google AI Studio、Claude Console 或 OpenAI Platform）申请的密钥。
-- 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`base_url` 里的 `your-project-id` 换成自己的项目 ID。Agent Platform 的 Interactions API 只接受 OAuth：`protocol` 填 `gemini-interactions` 时，`credentials_file` 填存放 OAuth 凭据的文件路径，凭据按下一段的步骤生成。`protocol` 填 `gemini-generate` 时，脚本改用 generateContent，`api_key` 填 Agent Platform 的 API 密钥即可。
+- 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`base_url` 里的 `your-project-id` 换成自己的项目 ID。Agent Platform 的 Interactions API 只接受 OAuth：`protocol` 填 `gemini-interactions` 时，`credentials_file` 填存放 OAuth 凭据的文件路径，凭据按下一段的步骤生成。
 - 使用中转站时，`protocol` 选中转站支持的协议（多数中转站支持 `openai-responses` 或 `anthropic`），`base_url` 填中转站给出的地址，`model` 填中转站上的模型名。
 - 所在网络无法访问某个接口时，在该读者的条目里填写 `proxy`。
 - 示例文件里 GPT 读者的 `prompt` 是只针对这个模型族的附加要求，原因见 `SKILL.md` 的“配置”一节；换用其他模型时按需修改或删除。
@@ -36,20 +36,27 @@
 
 ## 检查配置
 
-在 `scripts` 目录下运行回归测试：
+回归测试与类型检查使用技能目录下的 `.venv`，先在技能目录下准备这个环境：
 
 ```bash
-python -m unittest test_reader_test test_consult test_endpoints
+uv venv --python 3.15 .venv
+uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib
 ```
 
-修改脚本后，在技能目录下运行 `pyright` 或 `basedpyright` 执行类型检查，配置文件为 `pyproject.toml`。
+再在 `scripts` 目录下用这个环境的 Python 运行回归测试（Windows 上把 `../.venv/bin/python` 换成 `..\.venv\Scripts\python`）：
+
+```bash
+../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints
+```
+
+修改脚本后，在技能目录下运行 `uvx basedpyright` 或 `pyright` 执行类型检查，配置文件为 `pyproject.toml`。
 
 再用一个读者发送一次真实请求：
 
 ```bash
 echo "这是一句测试。" > t.md
-python scripts/reader_test.py split t.md --out units.json
+uv run scripts/reader_test.py split t.md --out units.json
 echo "这句话是一位同事写给你的。你是一名普通读者。" > p.txt
-python scripts/reader_test.py run --units units.json --persona p.txt --mode whole --reader gemini --out out
+uv run scripts/reader_test.py run --units units.json --persona p.txt --mode whole --reader gemini --out out
 ```
 

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.15"
+# dependencies = ["anthropic>=2.8", "openai>=3.49", "google-genai>=3.1"]
+# ///
 """Reader testing: split a text into units, run model readers over it, print what to score."""
 import argparse
 import json

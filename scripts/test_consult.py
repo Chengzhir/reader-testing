@@ -1,9 +1,9 @@
 import contextlib
-import io
 import json
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -26,17 +26,10 @@ A1: Message = {"role": "assistant", "text": "a1"}
 Q2: Message = {"role": "user", "text": "q2"}
 
 
-class Response(io.BytesIO):
-    def __enter__(self) -> "Response":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-
 def read(protocol: WireProtocol, *events: Event) -> models.Reply:
-    body = Response(b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events))
-    with mock.patch.object(models, "_post", return_value=body):
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+        yield from events
+    with mock.patch.object(models, "_sdk_events", fake):
         return models.stream(entry(protocol), {})
 
 
@@ -59,7 +52,7 @@ class BodyTest(unittest.TestCase):
         body = consult.interactions_body(GEMINI, [SYSTEM, Q1], "high", True)
         self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q1"}]}])
         self.assertEqual((body["system_instruction"], body["tools"]), ("规则", [{"type": "google_search"}]))
-        self.assertTrue(body["store"])
+        self.assertTrue(body["store"] and body["background"])
         self.assertNotIn("previous_interaction_id", body)
 
     def test_later_turn_sends_only_the_new_message_and_the_system_instruction_again(self) -> None:
@@ -88,14 +81,6 @@ class BodyTest(unittest.TestCase):
         claude = consult.history_body(entry("anthropic"), [SYSTEM, Q1], "high", True)
         self.assertEqual((claude["system"], claude["tools"][0]["type"]), ("规则", "web_search_20250305"))
 
-    def test_generate_content_resends_the_history_as_user_and_model_turns(self) -> None:
-        body = consult.history_body(entry("gemini-generate"), [SYSTEM, Q1, A1, Q2], "high", True)
-        self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
-        self.assertEqual(body["contents"][1]["parts"], [{"text": "a1"}])
-        self.assertEqual((body["systemInstruction"], body["tools"]), ({"parts": [{"text": "规则"}]}, [{"googleSearch": {}}]))
-        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
-        self.assertNotIn("model", body)
-
     def test_no_effort_leaves_the_thinking_settings_to_the_model(self) -> None:
         self.assertNotIn("thinking_level", consult.interactions_body(GEMINI, [Q1], None, False)["generation_config"])
         claude = consult.history_body(entry("anthropic"), [Q1], None, False)
@@ -108,7 +93,7 @@ class CitationTest(unittest.TestCase):
                      {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "甲乙。丙丁。"}},
                      {"event_type": "step.delta", "index": 0, "delta": {"type": "text_annotation_delta", "annotations": [
                          {"type": "url_citation", "url": "https://a.example/", "title": "a", "end_index": 9}]}},
-                     {"event_type": "interaction.completed", "interaction": {"usage": {}}})
+                     {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}})
         self.assertEqual((reply.text, reply.citations), ("甲乙。丙丁。", (Citation(3, "https://a.example/", "a"),)))
 
     def test_openai_gives_character_offsets_within_each_message(self) -> None:
@@ -121,27 +106,6 @@ class CitationTest(unittest.TestCase):
                      {"type": "response.completed", "response": {"usage": {}}})
         self.assertEqual((reply.text, reply.searches), ("先搜索。\n\n答案是三。", 1))
         self.assertEqual(reply.citations, (Citation(11, "https://b.example/", "b"),))
-
-    def test_generate_content_gives_byte_offsets_across_the_answer_and_skips_thoughts(self) -> None:
-        grounding = {"webSearchQueries": ["q1", "q2"], "groundingChunks": [{"web": {"uri": "https://d.example/", "title": "d"}}],
-                     "groundingSupports": [{"segment": {"endIndex": 9}, "groundingChunkIndices": [0]}]}
-        reply = read("gemini-generate",
-                     {"candidates": [{"content": {"parts": [{"text": "想一想", "thought": True}, {"text": "甲乙。"}]}}]},
-                     {"candidates": [{"content": {"parts": [{"text": "丙丁。"}]}, "finishReason": "STOP", "groundingMetadata": grounding}],
-                      "usageMetadata": {"totalTokenCount": 9}})
-        self.assertEqual((reply.text, reply.searches, reply.usage), ("甲乙。丙丁。", 2, {"totalTokenCount": 9}))
-        self.assertEqual(reply.citations, (Citation(3, "https://d.example/", "d"),))
-
-    def test_an_error_agent_platform_prints_over_several_lines_fails_the_exchange_with_its_message(self) -> None:
-        body = (b'data: {"candidates": [{"content": {"parts": [{"text": "\\u7532"}]}}]}\n\n'
-                b'[{\n  "error": {\n    "code": 503,\n    "message": "The service is currently unavailable."\n  }\n}\n]\n')
-        with mock.patch.object(models, "_post", return_value=Response(body)), self.assertRaisesRegex(models.Retryable, "currently unavailable"):
-            models.stream(entry("gemini-generate"), {})
-
-    def test_generate_content_without_a_normal_finish_is_a_failed_exchange(self) -> None:
-        for ending in [{}, {"finishReason": "SAFETY"}]:
-            with self.assertRaises(models.Retryable):
-                read("gemini-generate", {"candidates": [{"content": {"parts": [{"text": "甲"}]}} | ending]})
 
     def test_anthropic_cites_the_whole_text_block(self) -> None:
         reply = read("anthropic",
@@ -184,17 +148,19 @@ def run(*argv: str, replies: list[models.Reply]) -> list[dict[str, Any]]:
 class MainTest(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        Path("reader-testing.json").write_text(json.dumps({"readers": {"gemini": GEMINI | {"effort": "medium", "chat_effort": "high"}}}))
+        Path("reader-testing.json").write_text(json.dumps({"readers": {"gemini": GEMINI | {"effort": "medium"}}}))
         Path("m.md").write_text("问题")
         Path("s.md").write_text("系统指令")
 
-    def test_the_chat_effort_applies_and_a_declined_turn_is_not_saved(self) -> None:
+    def test_the_readers_effort_applies_unless_given_and_a_declined_turn_is_not_saved(self) -> None:
         sent = run("ask", "--system", "s.md", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v1")])
+        sent += run("ask", "--effort", "high", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v2")])
         with self.assertRaisesRegex(SystemExit, "安全分类器"):
             run("ask", "c", "m.md", replies=[models.Reply("", {}, refusal="reasoning_extraction")])
         conv = json.loads(Path("conv_c.json").read_text())
-        self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, "系统指令"))
-        self.assertEqual([m["role"] for m in conv], ["system", "user", "assistant"])
+        self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "medium"}, "系统指令"))
+        self.assertEqual(sent[1]["generation_config"]["thinking_level"], "high")
+        self.assertEqual([m["role"] for m in conv], ["system", "user", "assistant", "user", "assistant"])
 
     def test_a_model_chosen_for_one_turn_is_sent_and_recorded_with_the_answer(self) -> None:
         sent = run("ask", "--model", "other", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v1")])

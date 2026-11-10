@@ -5,7 +5,6 @@
       "base_url": "https://generativelanguage.googleapis.com/v1beta",
       "model": "gemini-4-carbon",
       "effort": "medium",
-      "chat_effort": "high",
       "api_key_file": "~/.config/reader-testing/gemini.key",
       "proxy": ""
     },

@@ -1,11 +1,9 @@
 import contextlib
-import io
 import json
 import sys
 import tempfile
 import unittest
-import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -22,102 +20,81 @@ def entry(protocol: WireProtocol, **extra: Any) -> Entry:
     return cast(Entry, {"protocol": protocol, "base_url": "http://x/v1", "model": "m", "api_key": "k", **extra})
 
 
-class Response(io.BytesIO):
-    def __enter__(self) -> "Response":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-
-def sse(*events: Event) -> Response:
-    return Response(b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events))
+def sse(*events: Event) -> Callable[..., Iterator[Event]]:
+    """A stand-in for models._sdk_events that streams events."""
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+        yield from events
+    return fake
 
 
 ENDINGS: dict[WireProtocol, Event] = {
     "openai-responses": {"type": "response.completed", "response": {"usage": {}}},
-    "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"usage": {}}},
-    "gemini-generate": {"candidates": [{"finishReason": "STOP"}]},
+    "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}},
     "anthropic": {"type": "message_stop"},
 }
 
 
 def capture(protocol: WireProtocol, segments: list[Segment], effort: str | None = "high", **extra: Any) -> dict[str, Any]:
-    """Run one call against a fake server and return the JSON body the client sent."""
+    """Run one call against a fake SDK and return the body handed to it."""
     sent: dict[str, Any] = {}
 
-    def fake_post(entry: Entry, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> Response:
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
         sent.update(body)
-        return sse(ENDINGS[protocol])
+        yield ENDINGS[protocol]
 
-    with mock.patch.object(models, "_post", fake_post):
+    with mock.patch.object(models, "_sdk_events", fake):
         models.call(entry(protocol, **extra), segments, effort)
     return sent
+
+
+class StatusError(models.anthropic.AnthropicError):
+    """An SDK error for an HTTP status, as the SDKs raise it."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__("Insufficient user balance.")
+        self.status_code = status_code
 
 
 class StreamTest(unittest.TestCase):
     def test_a_stream_that_stops_before_its_closing_event_is_a_failed_exchange(self) -> None:
         for protocol in ENDINGS:
-            with mock.patch.object(models, "_post", return_value=sse()), self.assertRaises(models.Retryable):
+            with mock.patch.object(models, "_sdk_events", sse()), self.assertRaises(models.Retryable):
                 models.call(entry(protocol), [("读", False)], None)
 
     def test_an_answer_stopped_at_the_output_limit_is_reported_and_not_returned(self) -> None:
         limits: dict[WireProtocol, list[Event]] = {
             "openai-responses": [{"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}],
             "gemini-interactions": [{"event_type": "interaction.completed", "interaction": {"status": "incomplete"}}],
-            "gemini-generate": [{"candidates": [{"finishReason": "MAX_TOKENS"}]}],
             "anthropic": [{"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, {"type": "message_stop"}],
         }
         for protocol, events in limits.items():
-            with mock.patch.object(models, "_post", return_value=sse(*events)), self.assertRaises(models.Truncated):
+            with mock.patch.object(models, "_sdk_events", sse(*events)), self.assertRaises(models.Truncated):
                 models.call(entry(protocol), [("读", False)], None)
 
-    def test_an_answer_at_the_decode_limit_goes_on_from_googles_token(self) -> None:
-        first: dict[WireProtocol, Event] = {
-            "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"id": "hop-1", "status": "requires_continuation", "continuation_token": "tok", "usage": {"total_output_tokens": 1}}},
-            "gemini-generate": {"candidates": [{"finishReason": "CONTINUATION"}], "continuationToken": "tok", "usageMetadata": {"candidatesTokenCount": 1}},
-        }
-        last: dict[WireProtocol, Event] = {
-            "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"id": "hop-2", "status": "completed", "usage": {"total_output_tokens": 3}}},
-            "gemini-generate": {"candidates": [{"finishReason": "STOP"}], "usageMetadata": {"candidatesTokenCount": 2}},
-        }
-        text: dict[WireProtocol, Callable[[str], Event]] = {
-            "gemini-interactions": lambda t: {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": t}},
-            "gemini-generate": lambda t: {"candidates": [{"content": {"parts": [{"text": t}]}}]},
-        }
-        cases: list[tuple[WireProtocol, bool | None]] = [("gemini-interactions", True), ("gemini-interactions", False), ("gemini-generate", None)]
-        for protocol, store in cases:
-            sent: list[dict[str, Any]] = []
-            queue = iter([sse(text[protocol]("前半"), first[protocol]), sse(text[protocol]("后半"), last[protocol])])
+    def test_a_cut_background_interaction_is_read_again_from_google_instead_of_started_again(self) -> None:
+        created: Event = {"event_type": "interaction.created", "interaction": {"id": "ix"}}
+        text: Event = {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "答"}}
 
-            def fake_post(entry: Entry, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> Response:
-                sent.append(body)
-                return next(queue)
+        def cut(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+            started.append("ix")
+            yield created
+            raise OSError("connection reset")
 
-            body = models.one_turn_body(entry(protocol), [("读", False)], None) | ({} if store is None else {"store": store})
-            with mock.patch.object(models, "_post", fake_post):
-                reply = models.stream(entry(protocol), body)
-            self.assertEqual(reply.text, "前半后半")
-            match protocol, store:
-                case "gemini-interactions", True:
-                    self.assertEqual(sent[1], {k: v for k, v in body.items() if k != "input"} | {"previous_interaction_id": "hop-1", "continuation_token": "tok"})
-                    self.assertEqual(reply.usage, {"total_output_tokens": 3})
-                case "gemini-interactions", _:
-                    self.assertEqual(sent[1], body | {"continuation_token": "tok"})
-                case _:
-                    self.assertEqual(sent[1], body | {"continuationToken": "tok"})
-                    self.assertEqual(reply.usage, {"candidatesTokenCount": 3})
+        replays: list[str] = []
 
-    def test_a_bare_json_error_line_from_google_fails_the_exchange_with_its_message(self) -> None:
-        body = (b'data: {"event_type": "interaction.created", "interaction": {"id": "i"}}\n\n'
-                b'{"error":{"message":"Request blocked due to copyright/recitation content.","code":"recitation"}}\n')
-        with mock.patch.object(models, "_post", return_value=Response(body)), self.assertRaisesRegex(models.Retryable, "recitation"):
-            models.call(entry("gemini-interactions"), [("读", False)], None)
+        def replay(entry: Entry, interaction_id: str, timeout: float) -> Iterator[Event]:
+            replays.append(interaction_id)
+            yield from (created, text, ENDINGS["gemini-interactions"])
 
-    def test_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(self) -> None:
+        with mock.patch.object(models, "_sdk_events", cut), mock.patch.object(models, "_replay", replay):
+            reply = models.call(entry("gemini-interactions"), [("读", False)], None)
+        self.assertEqual((reply.text, replays), ("答", ["ix"]))
+
+    def test_an_sdk_error_with_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(self) -> None:
         for code, kind in [(502, models.Retryable), (403, RuntimeError)]:
-            failure = urllib.error.HTTPError("http://x", code, "status", cast(Any, {}), io.BytesIO(b'{"error": "Insufficient user balance."}'))
-            with mock.patch.object(models, "_post", side_effect=failure), self.assertRaisesRegex(kind, f"HTTP {code}: .*Insufficient"):
+            def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], code: int = code) -> Iterator[Event]:
+                raise StatusError(code)
+            with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(kind, "Insufficient"):
                 models.call(entry("anthropic"), [("读", False)], None)
 
 
@@ -219,11 +196,11 @@ class RefusalTest(unittest.TestCase):
         sent: list[dict[str, Any]] = []
         refusal: Event = {"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "reasoning_extraction"}}}
 
-        def fake_post(entry: Entry, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> Response:
+        def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
             sent.append(body)
-            return sse(refusal, ENDINGS["anthropic"])
+            yield from (refusal, ENDINGS["anthropic"])
 
-        with mock.patch.object(models, "_post", fake_post):
+        with mock.patch.object(models, "_sdk_events", fake):
             self.assertEqual(models.call(CLAUDE, [("读", False)], "xhigh").refusal, "reasoning_extraction")
             models.call(CLAUDE, [("读", False)], None)
         self.assertEqual((sent[0]["thinking"], sent[0]["output_config"]), ({"type": "adaptive"}, {"effort": "xhigh"}))
@@ -302,28 +279,13 @@ class CacheLayoutTest(unittest.TestCase):
         r = capture("openai-responses", segments)
         self.assertEqual((r["input"], r["reasoning"], r["stream"]), (models.joined(segments), {"effort": "high"}, True))
         g = capture("gemini-interactions", segments)
-        self.assertEqual((g["input"], g["generation_config"], g["stream"], g["store"]),
-                         (models.joined(segments), {"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, True, False))
+        self.assertEqual((g["input"], g["generation_config"], g["stream"], g["store"], g["background"]),
+                         (models.joined(segments), {"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, True, True, True))
 
     def test_no_effort_leaves_the_thinking_level_to_the_model(self) -> None:
         segments: list[Segment] = [("读", False)]
         self.assertNotIn("reasoning", capture("openai-responses", segments, effort=None))
         self.assertNotIn("thinking_level", capture("gemini-interactions", segments, effort=None)["generation_config"])
-        self.assertEqual(capture("gemini-generate", segments, effort=None)["generationConfig"], {"thinkingConfig": {"includeThoughts": True}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
-
-    def test_generate_sends_one_user_turn_and_names_the_model_only_in_the_url(self) -> None:
-        sent: dict[str, Any] = {}
-
-        def fake_post(entry: Entry, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> Response:
-            sent.update(body, url=url)
-            return sse(ENDINGS["gemini-generate"])
-
-        with mock.patch.object(models, "_post", fake_post):
-            models.call(entry("gemini-generate"), [("甲", True), ("乙", False)], "high")
-        self.assertEqual(sent["contents"], [{"role": "user", "parts": [{"text": "甲乙"}]}])
-        self.assertEqual(sent["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
-        self.assertEqual(sent["url"], "http://x/v1/publishers/google/models/m:streamGenerateContent?alt=sse")
-        self.assertNotIn("model", sent)
 
 
 QUESTIONS: list[reader_test.Question] = [{"q": "槽的编号是什么？", "a": "数组下标"}]

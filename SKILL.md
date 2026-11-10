@@ -54,7 +54,7 @@ description: 读者测试、文风审读与征询意见：由其他模型扮演�
 1. 切分文本：
 
    ```bash
-   python scripts/reader_test.py split <文本.md> --out units.json
+   uv run scripts/reader_test.py split <文本.md> --out units.json
    ```
 
    脚本打印带编号的单元。每个句子、列表项、表格行、代码块各自作为一个独立单元。
@@ -81,7 +81,7 @@ description: 读者测试、文风审读与征询意见：由其他模型扮演�
 4. 运行测试：
 
    ```bash
-   python scripts/reader_test.py run --units units.json --persona p1.txt --key key.json --mode notes --reader gemini --out out/p1
+   uv run scripts/reader_test.py run --units units.json --persona p1.txt --key key.json --mode notes --reader gemini --out out/p1
    ```
 
    `--mode` 取 `whole`、`incremental`、`notes` 或 `review`。`--reader` 取配置文件 `readers` 里的读者名；每个读者的协议、地址、默认模型、推理强度与密钥都写在配置文件里，配置文件的写法见“配置”一节。`--model` 换用同一个读者接口上的另一个模型；结果文件按实际使用的模型命名，如 `notes-gemini-4-carbon.json`。`--effort` 临时覆盖该读者的推理强度，取 `default` 时请求中不传思考参数。通读与仅作答读法下是否为 Anthropic 协议的读者添加 `--cache-head` 参数，见“多次调用之间的缓存”一节。
@@ -89,7 +89,7 @@ description: 读者测试、文风审读与征询意见：由其他模型扮演�
 5. 汇总结果：
 
    ```bash
-   python scripts/reader_test.py report out/*/*.json --key key.json
+   uv run scripts/reader_test.py report out/*/*.json --key key.json
    ```
 
    脚本先打印每份结果的调用次数与各项 token 用量合计，再依次列出被拒答的步骤、与标准答案对应的指称语解析、读者无法确定所指的指称语、被后文推翻的理解、查阅记录与前文回溯、动用的外部知识、复述与理解题作答；若设有开放题，最后按题列出各读者的回答。由执行测试的助手逐条对照原始材料判定正误。
@@ -171,7 +171,7 @@ description: 读者测试、文风审读与征询意见：由其他模型扮演�
 读者测试无法检出语体与句子组织的问题（见“原理”一节）。文风审读请另一个模型按写作规则逐处标出这类问题，并给出替换写法。作者写完写给人读的较长文字以后、做读者测试之前，先做一次文风审读。
 
 ```bash
-python scripts/consult.py style --context 背景.md <对话名> <文字.md>
+uv run scripts/consult.py style --context 背景.md <对话名> <文字.md>
 ```
 
 - 写作规则默认为技能自带的 `rules/style.md`，可以通过 `--rules` 替换为其他文件。`--context` 指向写作背景文件；这份文件写明作者、读者与读者所属的社群、文字的用途与发表场合，并附上文中转述或概括的原始材料：规则要求转述时沿用原文中已经合适的措辞，审读者需要原文才能核对。
@@ -184,7 +184,7 @@ python scripts/consult.py style --context 背景.md <对话名> <文字.md>
 需要另一个模型的判断时，用 `consult.py ask` 与这个模型多轮对话：
 
 ```bash
-python scripts/consult.py ask [--reader 读者名] <对话名> <消息.md> [图片 ...]
+uv run scripts/consult.py ask [--reader 读者名] <对话名> <消息.md> [图片 ...]
 ```
 
 - 消息与附件里给出被征询的模型作判断所需的全部材料：原始要求、判断所针对的材料本身、已有的方案或草稿、征询方自己的分析，以及具体的问题。被征询的模型读不到征询方与用户之间的对话，也读不到征询方的文件，只能读到消息与附件。
@@ -216,31 +216,32 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 | 字段 | 含义 |
 | --- | --- |
-| `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`gemini-generate`（Google Agent Platform 的 generateContent，接受 API 密钥）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站） |
-| `base_url` | 接口地址，脚本在其后接 `/interactions`、`/responses`、`/messages`，`gemini-generate` 时接 `/publishers/google/models/<模型>:streamGenerateContent`；官方地址见示例文件，Agent Platform 的地址含项目 ID（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），中转站填中转站给出的地址 |
+| `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站）。脚本经三家的官方 SDK（google-genai、openai、anthropic）发送请求 |
+| `base_url` | 接口地址，写到 API 版本为止，与官方文档里的地址形式相同；官方地址见示例文件。Agent Platform 的地址含项目 ID 与区域（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），脚本据此按 Agent Platform 的方式创建 Google 的客户端。中转站填中转站给出的地址 |
 | `model` | 模型名 |
-| `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 GPT 读者设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
-| `chat_effort` | 可选，`consult.py` 使用的推理强度；未设置则用 `effort`。示例配置中 Gemini 读者的 `effort` 为 `medium`（读者测试用），`chat_effort` 为 `high`（征询意见与文风审读用） |
+| `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 Gemini 读者设为 `medium`，调用者按每次任务需要多少推理，用两个脚本的 `--effort` 调高或调低；GPT 读者设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
 | `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |
-| `credentials_file` | 仅两种 Google 协议：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
+| `credentials_file` | 仅 `gemini-interactions`：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
 | `cache_ttl` | 仅 Anthropic 协议：`5m` 或 `1h`，见“多次调用之间的缓存”一节 |
-| `max_tokens` | 可选，输出上限（含思考）。Anthropic 协议默认 64000；两种 Google 协议默认 1048576，即 Gemini 4 接受的最大值。Gemini 的回答超过 Google 每次请求的生成上限时，Google 返回续接令牌，脚本按 Google 官方 SDK 的做法带上令牌接着请求，把各段接成一个回答：保存过的 Interaction 以它的 ID 接续，不再发送输入；没有保存的，连同原来的输入重发 |
+| `max_tokens` | 可选，输出上限（含思考）。Anthropic 协议默认 64000；`gemini-interactions` 默认 1048576，即 Gemini 4 接受的最大值 |
 | `prompt` | 可选，追加在每个人设末尾的附加指令，用于仅针对某个模型族的要求；不写入人设文件，以免影响其他模型族。示例配置为 GPT 读者设置了这一字段：GPT 回答开放题时常常只列出它认为文章未回答的问题，不给出自己的看法。经实测，加上这段指令后，GPT 的意见篇幅增加约一半，多出的是读者自己的判断与补充方案。Gemini（实测时为 gemini-4-argon）与 Claude 在同样的测试中本来就给出自己的看法，因此只为 GPT 设置 |
 | `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量 |
 
-所有请求都以流式发送：中转站的网关可能在约两分钟内没有收到数据时断开连接，而非流式请求要等模型生成完毕才返回第一个字节。
+所有请求都以流式发送：中转站的网关可能在约两分钟内没有收到数据时断开连接，而非流式请求要等模型生成完毕才返回第一个字节。Gemini 以后台模式（`background: true`）调用：回答超过 Google 每次请求的生成上限时，由 Google 在服务端接着生成；事件流中途断开时，脚本按 Interaction 的 ID 重新读取这次生成，不另发一次请求。
+
+两个脚本依赖三家的官方 SDK，开头按 PEP 723 声明了依赖：用 `uv run` 运行时，uv 自动准备依赖；直接用 `python` 运行时，先执行 `pip install anthropic openai google-genai`。
 
 ## 资源
 
-- `scripts/reader_test.py`：包含文本切分（`split`）、四种读法执行（`run`）与结果汇总（`report`），仅使用 Python 标准库。每一步调用读者模型时，按调用的结果处理：
+- `scripts/reader_test.py`：包含文本切分（`split`）、四种读法执行（`run`）与结果汇总（`report`）。每一步调用读者模型时，按调用的结果处理：
   - 连接中断、网关返回 408、429、5xx，或响应流在结束事件之前中断：将同一请求原样重发，至多两次；第三次仍失败则结束运行。其他 HTTP 错误（如 400、403）直接结束运行，并打印上游返回的错误内容。回答在输出上限处中断（多半是模型的思考用掉了输出上限）时也直接结束运行，并提示调低推理强度：原样重发通常还会停在同一处。
   - 回复不是合法的 JSON（常见原因为引用 HTML 代码时未转义双引号）：在请求末尾附上错误位置后重新请求，至多两次，仍不合法则将该步记录为 `raw`。
   - Claude 读者的请求被 Anthropic 的安全分类器拒答时，脚本不重发，也不自行改动请求。被拒的步骤记为 `refusal` 并注明类别；凭笔记逐句读在被拒的单元处停止，因为之后的单元要凭缺了这一单元的笔记阅读。已完成的步骤照常保存，随后脚本以错误结束，打印拒答类别与三种可选的改动。Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒，并建议换用其他模型重试；是否改动、改动哪一处后重跑，由执行测试的助手决定。三种改动是：类别为 `reasoning_extraction` 时，在人设里如实写明待测文字的作者，因为人设没有写作者，或把作者写成“你此前的回答”这类指向读者本人的说法时，请求比如实写明作者时更容易被归入这一类（见“步骤”一节第 3 步）；加 `--effort default`，请求里不再带思考参数（`thinking` 与 `effort`），担任读者的模型不变；换用其他公司的模型担任这个读者，读者所属的模型族随之改变。经实测，以 `cyber` 或 `reasoning_extraction` 类被拒的请求，去掉思考参数后都通过了。
 
   脚本记录每次调用的 token 用量，并在汇总时打印合计值。
-- `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择读者，默认为 `gemini`；`--model` 换用这个读者接口上的另一个模型；不指定 `--effort` 时，推理强度依次取所选模型的 `chat_effort` 与 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选读者使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；上一轮由另一个模型回答时，脚本发送全部对话历史；所选读者使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答，或者回答在输出上限处中断时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
+- `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择读者，默认为 `gemini`；`--model` 换用这个读者接口上的另一个模型；不指定 `--effort` 时取所选读者配置里的 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选读者使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；上一轮由另一个模型回答时，脚本发送全部对话历史；所选读者使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答，或者回答在输出上限处中断时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
-- `scripts/endpoints.py`、`scripts/models.py`：读取配置文件、以 OAuth 凭据换取访问令牌，以及四种协议的流式调用。
+- `scripts/endpoints.py`、`scripts/models.py`：读取配置文件，以及经三家官方 SDK 的流式调用。
 - `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，浏览器授权由 Google 的 google-auth-oauthlib 完成，用 `uv run` 运行，步骤见 README。
-- `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`：回归测试。在 `scripts` 目录下运行 `python -m unittest test_reader_test test_consult test_endpoints`。
-- `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。检查使用技能目录下的 `.venv`，其中装有 google-auth-oauthlib，供解析 `google_oauth.py` 的导入：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv google-auth-oauthlib`。
+- `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`：回归测试。在 `scripts` 目录下用技能目录下 `.venv` 里的 Python 运行 `python -m unittest test_reader_test test_consult test_endpoints`。
+- `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。类型检查与回归测试都使用技能目录下的 `.venv`：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib`。

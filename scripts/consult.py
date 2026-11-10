@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.15"
+# dependencies = ["anthropic>=2.8", "openai>=3.49", "google-genai>=3.1"]
+# ///
 """Consult a model from the reader-testing config in a conversation kept on disk.
 
-usage: python consult.py ask   [options] <conversation> <message.md> [image ...]
-       python consult.py style [options] [--rules PATH] [--context PATH] <conversation> <text.md>
+usage: uv run consult.py ask   [options] <conversation> <message.md> [image ...]
+       uv run consult.py style [options] [--rules PATH] [--context PATH] <conversation> <text.md>
 options: --reader NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH
 
 History lives in conv_<conversation>.json in the current directory, each reply in reply_<conversation>_<n>.md
@@ -72,8 +76,6 @@ def image_part(path: str, protocol: WireProtocol) -> Part:
     match protocol:
         case "gemini-interactions":
             return {"type": "image", "mime_type": mime, "data": data}
-        case "gemini-generate":
-            return {"inlineData": {"mimeType": mime, "data": data}}
         case "anthropic":
             return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
         case "openai-responses":
@@ -84,8 +86,6 @@ def content(message: Message, protocol: WireProtocol) -> list[Part]:
     match protocol:
         case "openai-responses":
             text = {"type": "output_text" if message["role"] == "assistant" else "input_text", "text": message["text"]}
-        case "gemini-generate":
-            text = {"text": message["text"]}
         case _:
             text = {"type": "text", "text": message["text"]}
     return [text, *(image_part(p, protocol) for p in message.get("images", []))]
@@ -95,8 +95,6 @@ def search_tools(protocol: WireProtocol) -> list[Part]:
     match protocol:
         case "gemini-interactions":
             return [{"type": "google_search"}]
-        case "gemini-generate":
-            return [{"googleSearch": {}}]
         case "openai-responses":
             return [{"type": "web_search"}]
         case "anthropic":
@@ -118,7 +116,8 @@ def interactions_body(entry: Entry, conv: list[Message], effort: str | None, sea
     previous = last.get("interaction_id") if last and last.get("model") == entry["model"] else None
     sent = turns[-1:] if previous else turns
     payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in sent]
-    body: models.Body = {"model": entry["model"], "input": payload, "store": True, "stream": True,
+    # Background interactions must be stored; Google carries a long generation on past its per-request limits.
+    body: models.Body = {"model": entry["model"], "input": payload, "store": True, "background": True, "stream": True,
                          "generation_config": models.interactions_config(entry, effort)}
     # Google does not carry the system instruction over from the previous interaction.
     if system:
@@ -134,14 +133,9 @@ def history_body(entry: Entry, conv: list[Message], effort: str | None, search: 
     protocol = entry["protocol"]
     system, turns = split(conv)
     match protocol:
-        case "gemini-generate":
-            body: models.Body = {"contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": content(m, protocol)} for m in turns],
-                                 "generationConfig": models.generate_config(entry, effort)}
-            if system:
-                body["systemInstruction"] = {"parts": [{"text": system}]}
         case "anthropic":
             messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
-            body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}
+            body: models.Body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}
             if system:
                 body["system"] = system
             if effort:
@@ -208,7 +202,7 @@ def main() -> None:
     common.add_argument("--reader", default="gemini", help="配置文件里的读者名，默认为 gemini")
     common.add_argument("--model", help="换用这个读者接口上的另一个模型（如 gemini-4-argon）；不指定时用配置里的 model")
     common.add_argument("--config", help="配置文件路径")
-    common.add_argument("--effort", help="推理强度；不指定时取该读者的 chat_effort，未设置再取 effort；default 表示不传思考参数")
+    common.add_argument("--effort", help="推理强度；不指定时取该读者配置里的 effort；default 表示不传思考参数")
     common.add_argument("--no-search", dest="search", action="store_false", help="不提供联网搜索")
     common.add_argument("--system", default=str(RULES / "consult.md"), help="系统指令文件，none 表示不设；只在创建对话时读取")
     ap = argparse.ArgumentParser(description="与配置文件里的一个模型对话：征询意见，或请它按写作规则审读文字。")
@@ -221,7 +215,7 @@ def main() -> None:
     style.add_argument("name"); style.add_argument("text")
     a = ap.parse_args()
     entry = endpoints.reader(endpoints.load(a.config), a.reader, a.model)
-    effort: str | None = None if a.effort == "default" else a.effort or entry.get("chat_effort") or entry.get("effort")
+    effort: str | None = None if a.effort == "default" else a.effort or entry.get("effort")
     here = Path.cwd()
     conv_path = here / f"conv_{a.name}.json"
     conv: list[Message] = json.loads(conv_path.read_text()) if conv_path.exists() else []

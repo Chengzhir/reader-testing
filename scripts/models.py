@@ -1,14 +1,28 @@
-"""Streamed calls to reader models over four wire protocols. Streaming keeps relay gateways from closing a
-request that sends no bytes for a couple of minutes, which a long-thinking model does when not streamed."""
-import http.client
+"""Streamed calls to reader models through each provider's official SDK: anthropic, openai and google-genai.
+
+Each SDK stream is read back as the event dicts the provider documents, so one reader per protocol turns the
+events into a Reply. Streaming keeps relay gateways from closing a request that sends no bytes for a couple of
+minutes, which a long-thinking model does when not streamed. Gemini runs as a background interaction: Google
+carries the generation on past its per-request limits, and a stream cut on the way is read again from Google.
+"""
+import functools
+import inspect
 import json
-import urllib.error
-import urllib.request
+import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
-from endpoints import Entry, access_token, opener
+import anthropic
+import httpx2
+import openai
+from google import genai
+from google.auth.exceptions import RefreshError
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+from google.oauth2.credentials import Credentials
+
+from endpoints import Entry
 
 type Event = dict[str, Any]
 type Usage = dict[str, Any]
@@ -17,6 +31,11 @@ type Segment = tuple[str, bool]
 type StreamReader = Callable[[Iterable[Event]], Reply]
 
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
+CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
+# The largest max_output_tokens Google accepts for Gemini 4.
+GEMINI_MAX_OUTPUT = 1_048_576
+# A Google base URL: the host and API version, and for Agent Platform the project and location.
+GOOGLE_BASE = re.compile(r"(?P<host>https?://[^/]+)/(?P<version>v[^/]+)(?:/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+))?/?")
 
 
 class Retryable(Exception):
@@ -46,18 +65,6 @@ class Reply:
     interaction_id: str | None = None
     searches: int = 0
     citations: tuple[Citation, ...] = ()
-    # Google's token for resuming an answer that reached the per-request decode limit.
-    continuation: str | None = None
-
-    def followed_by(self, rest: "Reply", cumulative_usage: bool) -> "Reply":
-        """This answer with the part decoded after it; rest's usage already counts this part when cumulative."""
-        usage = rest.usage if cumulative_usage else _summed(self.usage, rest.usage)
-        shifted = tuple(Citation(c.end + len(self.text), c.url, c.title) for c in rest.citations)
-        return Reply(self.text + rest.text, usage, rest.refusal, rest.interaction_id, self.searches + rest.searches, self.citations + shifted, rest.continuation)
-
-
-def _summed(a: Usage, b: Usage) -> Usage:
-    return {k: a.get(k, 0) + b.get(k, 0) if isinstance(b.get(k), int) and isinstance(a.get(k, 0), int) else b.get(k, a.get(k)) for k in a.keys() | b.keys()}
 
 
 class _Parts:
@@ -95,24 +102,6 @@ class _Parts:
             citations += [Citation(len(text) + self._local(part, end), url, title) for end, url, title in self.marks.get(key, [])]
             text += part
         return text, tuple(citations)
-
-
-def _events(lines: Iterable[bytes]) -> Iterator[Event]:
-    # Google writes some errors, the recitation block among them, as bare JSON outside the SSE framing: one line
-    # from the Interactions API, a pretty-printed array over several lines from Agent Platform.
-    bare = b""
-    for raw in lines:
-        line = raw.strip()
-        if bare or line.startswith((b"{", b"[")):
-            bare += line
-            try:
-                found: object = json.loads(bare)
-            except json.JSONDecodeError:
-                continue
-            bare = b""
-            yield from cast(list[Event], found) if isinstance(found, list) else [cast(Event, found)]
-        elif line.startswith(b"data:") and (data := line[5:].strip()) and data != b"[DONE]":
-            yield json.loads(data)
 
 
 def _failed(error: object) -> Retryable:
@@ -168,12 +157,9 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
                         parts.cite(ev.get("index"), note, note.get("end_index"))
             case {"event_type": "interaction.completed", "interaction": {"status": "failed" | "cancelled" as status}}:
                 raise Retryable(f"interaction {status}")
-            case {"event_type": "interaction.completed", "interaction": {"status": "requires_continuation", "continuation_token": str(token), "id": str(hop)} as interaction}:
-                text, citations = parts.assemble()
-                return Reply(text, interaction.get("usage") or {}, interaction_id=hop, searches=searches, citations=citations, continuation=token)
-            case {"event_type": "interaction.completed", "interaction": {"status": "incomplete" | "requires_continuation" as status}}:
-                raise Truncated(f"interaction {status}")
-            case {"event_type": "interaction.completed", "interaction": interaction}:
+            case {"event_type": "interaction.completed", "interaction": {"status": "incomplete"}}:
+                raise Truncated("interaction incomplete")
+            case {"event_type": "interaction.completed", "interaction": {"status": "completed"} as interaction}:
                 text, citations = parts.assemble()
                 return Reply(text, interaction.get("usage") or {}, interaction_id=interaction.get("id", interaction_id), searches=searches, citations=citations)
             case {"event_type": "error"} | {"error": _}:
@@ -217,122 +203,101 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
     raise Retryable("stream ended before message_stop")
 
 
-def _read_generate(events: Iterable[Event]) -> Reply:
-    # streamGenerateContent has no closing event: the chunk carrying finishReason ends the answer. Grounding
-    # supports give UTF-8 byte offsets into the whole answer text.
-    parts = _Parts(utf8_offsets=True)
-    sources: list[dict[str, Any]] = []
-    supports: list[dict[str, Any]] = []
-    searches = 0
-    usage: Usage = {}
-    finish: str | None = None
-    token: str | None = None
-    for ev in events:
-        if "error" in ev:
-            raise _failed(ev["error"])
-        usage |= ev.get("usageMetadata") or {}
-        token = ev.get("continuationToken") or token
-        candidates: list[dict[str, Any]] = ev.get("candidates") or []
-        for candidate in candidates:
-            content: dict[str, Any] = candidate.get("content") or {}
-            pieces: list[dict[str, Any]] = content.get("parts") or []
-            for part in pieces:
-                if isinstance(piece := part.get("text"), str) and not part.get("thought"):
-                    parts.add(0, piece)
-            grounding: dict[str, Any] = candidate.get("groundingMetadata") or {}
-            searches = max(searches, len(grounding.get("webSearchQueries") or []))
-            sources = grounding.get("groundingChunks") or sources
-            supports = grounding.get("groundingSupports") or supports
-            reason: str | None = candidate.get("finishReason")
-            finish = reason or finish
-    if finish is None:
-        raise Retryable("stream ended before finishReason")
-    if finish == "MAX_TOKENS" or (finish == "CONTINUATION" and not token):
-        raise Truncated(f"finishReason {finish}")
-    if finish not in ("STOP", "CONTINUATION"):
-        raise Retryable(f"finishReason {finish}")
-    for support in supports:
-        indices: list[int] = support.get("groundingChunkIndices") or []
-        segment: dict[str, Any] = support.get("segment") or {}
-        for i in indices:
-            if i < len(sources):
-                web: dict[str, Any] = sources[i].get("web") or {}
-                parts.cite(0, {"url": web.get("uri"), "title": web.get("title")}, segment.get("endIndex"))
-    text, citations = parts.assemble()
-    return Reply(text, usage, searches=searches, citations=citations, continuation=token if finish == "CONTINUATION" else None)
+READERS: dict[str, StreamReader] = {"openai-responses": _read_responses, "gemini-interactions": _read_interactions, "anthropic": _read_anthropic}
 
 
-def _google_auth(entry: Entry) -> dict[str, str]:
-    if credentials_file := entry.get("credentials_file"):
-        return {"authorization": f"Bearer {access_token(entry, credentials_file)}"}
-    return {"x-goog-api-key": entry.get("api_key", "")}
+def _http(proxy: str, timeout: float) -> httpx2.Client:
+    # The reader's own proxy setting decides; the environment's proxy variables are not read.
+    return httpx2.Client(proxy=proxy or None, trust_env=False, timeout=timeout)
 
 
-def _wire(entry: Entry) -> tuple[str, dict[str, str], StreamReader]:
-    # reader() let an entry without a key through only with a credentials file, which load() allows only for Google.
-    base, key = entry["base_url"].rstrip("/"), entry.get("api_key", "")
-    match entry["protocol"]:
-        case "openai-responses":
-            return f"{base}/responses", {"authorization": f"Bearer {key}"}, _read_responses
-        case "gemini-interactions":
-            return f"{base}/interactions", _google_auth(entry), _read_interactions
-        case "gemini-generate":
-            return f"{base}/publishers/google/models/{entry['model']}:streamGenerateContent?alt=sse", _google_auth(entry), _read_generate
+@functools.cache
+def _client(protocol: str, base_url: str, key: str, credentials_file: str, proxy: str, timeout: float) -> Any:
+    match protocol:
         case "anthropic":
-            return f"{base}/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}, _read_anthropic
+            # The config names the versioned REST base, as relays document it; the SDK adds /v1 itself.
+            return anthropic.Anthropic(api_key=key, base_url=base_url.rstrip("/").removesuffix("/v1"), max_retries=0, http_client=_http(proxy, timeout))
+        case "openai-responses":
+            return openai.OpenAI(api_key=key, base_url=base_url, max_retries=0, http_client=_http(proxy, timeout))
+        case _:
+            if not (base := GOOGLE_BASE.fullmatch(base_url)):
+                raise RuntimeError(f"无法识别的 Google 接口地址：{base_url}")
+            options = genai_types.HttpOptions(api_version=base["version"], timeout=int(timeout * 1000), client_args={"proxy": proxy or None, "trust_env": False})
+            if base["project"]:
+                # google-auth leaves the parameters of this classmethod unannotated.
+                credentials = Credentials.from_authorized_user_file(credentials_file, [CLOUD_PLATFORM]) if credentials_file else None  # pyright: ignore[reportUnknownMemberType]
+                return genai.Client(vertexai=True, project=base["project"], location=base["location"], credentials=credentials, http_options=options)
+            options.base_url = base["host"]
+            return genai.Client(api_key=key, http_options=options)
 
 
-def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: float) -> http.client.HTTPResponse:
-    request = urllib.request.Request(url, json.dumps(body).encode(), headers | {"content-type": "application/json"})
-    return opener(entry).open(request, timeout=timeout)
+def _sdk(entry: Entry, timeout: float) -> Any:
+    return _client(entry["protocol"], entry["base_url"], entry.get("api_key", ""), entry.get("credentials_file", ""), entry.get("proxy", ""), timeout)
 
 
-def _exchange(entry: Entry, body: Body, timeout: float) -> Reply:
-    try:
-        url, headers, read = _wire(entry)
-        with _post(entry, url, headers, body, timeout) as response:
-            return read(_events(response))
-    except urllib.error.HTTPError as e:
-        with e:
-            detail = f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:500]}"
-        raise (Retryable(detail) if e.code in RETRY_STATUSES else RuntimeError(detail)) from None
-    except (OSError, http.client.HTTPException) as e:
-        raise Retryable(str(e)) from None
+def _create(method: Callable[..., Any], body: Body) -> Any:
+    """Calls a Stainless-built create(); fields its version does not name yet go in extra_body."""
+    named = inspect.signature(method).parameters
+    known = {k: v for k, v in body.items() if k in named}
+    extra = {k: v for k, v in body.items() if k not in named}
+    return method(**known, **({"extra_body": extra} if extra else {}))
 
 
-def _resumed(entry: Entry, body: Body, reply: Reply, token: str) -> Body:
-    """The request that decodes on from where reply stopped, as Google's SDKs build it: a stored interaction is
-    resumed by its id without the input, and anything unstored is sent again with the token."""
-    if entry["protocol"] == "gemini-generate":
-        return body | {"continuationToken": token}
-    if body.get("store") is not False and reply.interaction_id:
-        return {k: v for k, v in body.items() if k != "input"} | {"previous_interaction_id": reply.interaction_id, "continuation_token": token}
-    return body | {"continuation_token": token}
+def _sdk_events(entry: Entry, body: Body, timeout: float, started: list[str]) -> Iterator[Event]:
+    """The provider's stream as event dicts; started receives the id of a background interaction once it exists."""
+    client = _sdk(entry, timeout)
+    match entry["protocol"]:
+        case "anthropic":
+            events = _create(client.messages.create, body)
+        case "openai-responses":
+            events = _create(client.responses.create, body)
+        case _:
+            events = client.interactions.create(**body)
+    for event in events:
+        data: Event = event.to_dict()
+        interaction: dict[str, Any] = data.get("interaction") or {}
+        if data.get("event_type") == "interaction.created" and isinstance(created := interaction.get("id"), str):
+            started.append(created)
+        yield data
+
+
+def _replay(entry: Entry, interaction_id: str, timeout: float) -> Iterator[Event]:
+    for event in _sdk(entry, timeout).interactions.get(interaction_id, stream=True):
+        yield event.to_dict()
+
+
+def _failure(error: Exception) -> Exception:
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    if isinstance(status, int) and status not in RETRY_STATUSES:
+        return RuntimeError(f"HTTP {status}: {error}")
+    return Retryable(f"{type(error).__name__}: {error}")
+
+
+SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, genai_errors.APIError, httpx2.HTTPError, OSError)
 
 
 def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
-    """One answer; Google stops a long answer at the per-request decode limit and hands back a token to go on with."""
-    reply = _exchange(entry, body, timeout)
-    while (token := reply.continuation) is not None:
-        # An interaction's usage counts every hop so far; generateContent reports each hop on its own.
-        reply = reply.followed_by(_exchange(entry, _resumed(entry, body, reply, token), timeout), entry["protocol"] == "gemini-interactions")
-    return reply
+    read = READERS[entry["protocol"]]
+    started: list[str] = []
+    try:
+        try:
+            return read(_sdk_events(entry, body, timeout, started))
+        except (Retryable, *SDK_ERRORS) as cut:
+            if not started:
+                raise
+            # A background interaction goes on at Google after the stream is cut; read it again rather than start another.
+            try:
+                return read(_replay(entry, started[0], timeout))
+            except (Retryable, *SDK_ERRORS):
+                raise cut from None
+    except SDK_ERRORS as e:
+        raise _failure(e) from None
+    except RefreshError as e:
+        raise RuntimeError(f"Google 凭据刷新失败：{e}。刷新令牌被撤销时，在 scripts 目录下运行 uv run google_oauth.py 重新授权。") from None
 
 
 def joined(segments: Iterable[Segment]) -> str:
     return "".join(text for text, _ in segments)
-
-
-# The largest max_output_tokens Google accepts for Gemini 4; beyond its per-request decode limit an answer goes on
-# by continuation, so a long think does not end the answer.
-GEMINI_MAX_OUTPUT = 1_048_576
-
-
-def generate_config(entry: Entry, effort: str | None) -> Body:
-    """Thought summaries are asked for only to keep bytes flowing: without them Google sends nothing while the
-    model thinks, and a long think ends with the connection closed before any response."""
-    thinking = {"includeThoughts": True} | ({"thinkingLevel": effort} if effort else {})
-    return {"thinkingConfig": thinking, "maxOutputTokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT)}
 
 
 def interactions_config(entry: Entry, effort: str | None) -> Body:
@@ -355,10 +320,9 @@ def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> 
             if effort:
                 body["reasoning"] = {"effort": effort}
         case "gemini-interactions":
-            body = {"model": model, "input": joined(segments), "store": False, "stream": True, "generation_config": interactions_config(entry, effort)}
-        case "gemini-generate":
-            # The model is in the URL; Google caches a repeated prefix implicitly.
-            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}], "generationConfig": generate_config(entry, effort)}
+            # Background interactions must be stored.
+            body = {"model": model, "input": joined(segments), "store": True, "background": True, "stream": True,
+                    "generation_config": interactions_config(entry, effort)}
     return body
 
 
