@@ -216,8 +216,8 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 | 字段 | 含义 |
 | --- | --- |
-| `protocol` | `gemini-interactions`（Google Interactions API）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站） |
-| `base_url` | 接口地址，脚本在其后接 `/interactions`、`/responses` 或 `/messages`；官方地址见示例文件，中转站填中转站给出的地址 |
+| `protocol` | `gemini-interactions`（Google Interactions API）、`gemini-generate`（Google Agent Platform 的 generateContent；Agent Platform 的 Interactions API 不接受 API 密钥，也不提供全部模型）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站） |
+| `base_url` | 接口地址，脚本在其后接 `/interactions`、`/responses`、`/messages`，`gemini-generate` 时接 `/publishers/google/models/<模型>:streamGenerateContent`；官方地址见示例文件，Agent Platform 的地址含项目 ID（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），中转站填中转站给出的地址 |
 | `model` | 模型名 |
 | `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 GPT 读者设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
 | `chat_effort` | 可选，`consult.py` 使用的推理强度；未设置则用 `effort`。示例配置中 argon 的 `effort` 为 `medium`（读者测试用），`chat_effort` 为 `high`（征询意见与文风审读用） |

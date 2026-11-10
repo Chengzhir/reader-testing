@@ -1,4 +1,4 @@
-"""Streamed calls to reader models over three wire protocols. Streaming keeps relay gateways from closing a
+"""Streamed calls to reader models over four wire protocols. Streaming keeps relay gateways from closing a
 request that sends no bytes for a couple of minutes, which a long-thinking model does when not streamed."""
 import http.client
 import json
@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
-from endpoints import Entry, WireProtocol, opener
+from endpoints import Entry, opener
 
 type Event = dict[str, Any]
 type Usage = dict[str, Any]
@@ -183,14 +183,58 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
     raise Retryable("stream ended before message_stop")
 
 
-def _wire(protocol: WireProtocol, key: str) -> tuple[str, dict[str, str], StreamReader]:
-    match protocol:
+def _read_generate(events: Iterable[Event]) -> Reply:
+    # streamGenerateContent has no closing event: the chunk carrying finishReason ends the answer. Grounding
+    # supports give UTF-8 byte offsets into the whole answer text.
+    parts = _Parts(utf8_offsets=True)
+    sources: list[dict[str, Any]] = []
+    supports: list[dict[str, Any]] = []
+    searches = 0
+    usage: Usage = {}
+    finish: str | None = None
+    for ev in events:
+        if "error" in ev:
+            raise _failed(ev["error"])
+        usage |= ev.get("usageMetadata") or {}
+        candidates: list[dict[str, Any]] = ev.get("candidates") or []
+        for candidate in candidates:
+            content: dict[str, Any] = candidate.get("content") or {}
+            pieces: list[dict[str, Any]] = content.get("parts") or []
+            for part in pieces:
+                if isinstance(piece := part.get("text"), str) and not part.get("thought"):
+                    parts.add(0, piece)
+            grounding: dict[str, Any] = candidate.get("groundingMetadata") or {}
+            searches = max(searches, len(grounding.get("webSearchQueries") or []))
+            sources = grounding.get("groundingChunks") or sources
+            supports = grounding.get("groundingSupports") or supports
+            reason: str | None = candidate.get("finishReason")
+            finish = reason or finish
+    if finish is None:
+        raise Retryable("stream ended before finishReason")
+    if finish not in ("STOP", "MAX_TOKENS"):
+        raise Retryable(f"finishReason {finish}")
+    for support in supports:
+        indices: list[int] = support.get("groundingChunkIndices") or []
+        segment: dict[str, Any] = support.get("segment") or {}
+        for i in indices:
+            if i < len(sources):
+                web: dict[str, Any] = sources[i].get("web") or {}
+                parts.cite(0, {"url": web.get("uri"), "title": web.get("title")}, segment.get("endIndex"))
+    text, citations = parts.assemble()
+    return Reply(text, usage, searches=searches, citations=citations)
+
+
+def _wire(entry: Entry) -> tuple[str, dict[str, str], StreamReader]:
+    base, key = entry["base_url"].rstrip("/"), entry["api_key"]
+    match entry["protocol"]:
         case "openai-responses":
-            return "/responses", {"authorization": f"Bearer {key}"}, _read_responses
+            return f"{base}/responses", {"authorization": f"Bearer {key}"}, _read_responses
         case "gemini-interactions":
-            return "/interactions", {"x-goog-api-key": key}, _read_interactions
+            return f"{base}/interactions", {"x-goog-api-key": key}, _read_interactions
+        case "gemini-generate":
+            return f"{base}/publishers/google/models/{entry['model']}:streamGenerateContent?alt=sse", {"x-goog-api-key": key}, _read_generate
         case "anthropic":
-            return "/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}, _read_anthropic
+            return f"{base}/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}, _read_anthropic
 
 
 def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: float) -> http.client.HTTPResponse:
@@ -199,9 +243,9 @@ def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: 
 
 
 def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
-    path, headers, read = _wire(entry["protocol"], entry["api_key"])
+    url, headers, read = _wire(entry)
     try:
-        with _post(entry, entry["base_url"].rstrip("/") + path, headers, body, timeout) as response:
+        with _post(entry, url, headers, body, timeout) as response:
             return read(_events(response))
     except urllib.error.HTTPError as e:
         with e:
@@ -234,6 +278,11 @@ def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> 
             body = {"model": model, "input": joined(segments), "store": False, "stream": True}
             if effort:
                 body["generation_config"] = {"thinking_level": effort}
+        case "gemini-generate":
+            # The model is in the URL; Google caches a repeated prefix implicitly.
+            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}]}
+            if effort:
+                body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
     return body
 
 

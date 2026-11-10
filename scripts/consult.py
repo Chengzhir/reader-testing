@@ -71,6 +71,8 @@ def image_part(path: str, protocol: WireProtocol) -> Part:
     match protocol:
         case "gemini-interactions":
             return {"type": "image", "mime_type": mime, "data": data}
+        case "gemini-generate":
+            return {"inlineData": {"mimeType": mime, "data": data}}
         case "anthropic":
             return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
         case "openai-responses":
@@ -78,10 +80,13 @@ def image_part(path: str, protocol: WireProtocol) -> Part:
 
 
 def content(message: Message, protocol: WireProtocol) -> list[Part]:
-    if protocol == "openai-responses":
-        text = {"type": "output_text" if message["role"] == "assistant" else "input_text", "text": message["text"]}
-    else:
-        text = {"type": "text", "text": message["text"]}
+    match protocol:
+        case "openai-responses":
+            text = {"type": "output_text" if message["role"] == "assistant" else "input_text", "text": message["text"]}
+        case "gemini-generate":
+            text = {"text": message["text"]}
+        case _:
+            text = {"type": "text", "text": message["text"]}
     return [text, *(image_part(p, protocol) for p in message.get("images", []))]
 
 
@@ -89,6 +94,8 @@ def search_tools(protocol: WireProtocol) -> list[Part]:
     match protocol:
         case "gemini-interactions":
             return [{"type": "google_search"}]
+        case "gemini-generate":
+            return [{"googleSearch": {}}]
         case "openai-responses":
             return [{"type": "web_search"}]
         case "anthropic":
@@ -125,19 +132,27 @@ def interactions_body(entry: Entry, conv: list[Message], effort: str | None, sea
 def history_body(entry: Entry, conv: list[Message], effort: str | None, search: bool) -> models.Body:
     protocol = entry["protocol"]
     system, turns = split(conv)
-    messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
-    if protocol == "anthropic":
-        body: models.Body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}
-        if system:
-            body["system"] = system
-        if effort:
-            body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-    else:
-        body = {"model": entry["model"], "input": [{"type": "message", **m} for m in messages], "stream": True}
-        if system:
-            body["instructions"] = system
-        if effort:
-            body["reasoning"] = {"effort": effort}
+    match protocol:
+        case "gemini-generate":
+            body: models.Body = {"contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": content(m, protocol)} for m in turns]}
+            if system:
+                body["systemInstruction"] = {"parts": [{"text": system}]}
+            if effort:
+                body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
+        case "anthropic":
+            messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
+            body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}
+            if system:
+                body["system"] = system
+            if effort:
+                body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+        case _:
+            messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
+            body = {"model": entry["model"], "input": [{"type": "message", **m} for m in messages], "stream": True}
+            if system:
+                body["instructions"] = system
+            if effort:
+                body["reasoning"] = {"effort": effort}
     if search:
         body["tools"] = search_tools(protocol)
     return body

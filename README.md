@@ -17,6 +17,7 @@
 复制 `reader-testing.example.json` 为 `reader-testing.json`，按自己可用的模型填写。每个读者写一个条目：
 
 - 使用官方接口时，`base_url` 用示例文件里的地址，`api_key` 填在对应平台（Google AI Studio、Claude Console 或 OpenAI Platform）申请的密钥。
+- 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`protocol` 填 `gemini-generate`，`base_url` 里的 `your-project-id` 换成自己的项目 ID，`api_key` 填 Agent Platform 的 API 密钥。Agent Platform 的 Interactions API 不接受 API 密钥，所以这里用 generateContent。
 - 使用中转站时，`protocol` 选中转站支持的协议（多数中转站支持 `openai-responses` 或 `anthropic`），`base_url` 填中转站给出的地址，`model` 填中转站上的模型名。
 - 所在网络无法访问某个接口时，在该读者的条目里填写 `proxy`。
 - 示例文件里 GPT 读者的 `prompt` 是只针对这个模型族的附加要求，原因见 `SKILL.md` 的“配置”一节；换用其他模型时按需修改或删除。

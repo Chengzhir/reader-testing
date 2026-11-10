@@ -82,6 +82,14 @@ class BodyTest(unittest.TestCase):
         claude = consult.history_body(entry("anthropic"), [SYSTEM, Q1], "high", True)
         self.assertEqual((claude["system"], claude["tools"][0]["type"]), ("规则", "web_search_20250305"))
 
+    def test_generate_content_resends_the_history_as_user_and_model_turns(self) -> None:
+        body = consult.history_body(entry("gemini-generate"), [SYSTEM, Q1, A1, Q2], "high", True)
+        self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
+        self.assertEqual(body["contents"][1]["parts"], [{"text": "a1"}])
+        self.assertEqual((body["systemInstruction"], body["tools"]), ({"parts": [{"text": "规则"}]}, [{"googleSearch": {}}]))
+        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"thinkingLevel": "high"}})
+        self.assertNotIn("model", body)
+
     def test_no_effort_leaves_the_thinking_settings_to_the_model(self) -> None:
         self.assertNotIn("generation_config", consult.interactions_body(GEMINI, [Q1], None, False))
         claude = consult.history_body(entry("anthropic"), [Q1], None, False)
@@ -107,6 +115,21 @@ class CitationTest(unittest.TestCase):
                      {"type": "response.completed", "response": {"usage": {}}})
         self.assertEqual((reply.text, reply.searches), ("先搜索。\n\n答案是三。", 1))
         self.assertEqual(reply.citations, (Citation(11, "https://b.example/", "b"),))
+
+    def test_generate_content_gives_byte_offsets_across_the_answer_and_skips_thoughts(self) -> None:
+        grounding = {"webSearchQueries": ["q1", "q2"], "groundingChunks": [{"web": {"uri": "https://d.example/", "title": "d"}}],
+                     "groundingSupports": [{"segment": {"endIndex": 9}, "groundingChunkIndices": [0]}]}
+        reply = read("gemini-generate",
+                     {"candidates": [{"content": {"parts": [{"text": "想一想", "thought": True}, {"text": "甲乙。"}]}}]},
+                     {"candidates": [{"content": {"parts": [{"text": "丙丁。"}]}, "finishReason": "STOP", "groundingMetadata": grounding}],
+                      "usageMetadata": {"totalTokenCount": 9}})
+        self.assertEqual((reply.text, reply.searches, reply.usage), ("甲乙。丙丁。", 2, {"totalTokenCount": 9}))
+        self.assertEqual(reply.citations, (Citation(3, "https://d.example/", "d"),))
+
+    def test_generate_content_without_a_normal_finish_is_a_failed_exchange(self) -> None:
+        for ending in [{}, {"finishReason": "SAFETY"}]:
+            with self.assertRaises(models.Retryable):
+                read("gemini-generate", {"candidates": [{"content": {"parts": [{"text": "甲"}]}} | ending]})
 
     def test_anthropic_cites_the_whole_text_block(self) -> None:
         reply = read("anthropic",

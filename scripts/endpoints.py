@@ -2,6 +2,8 @@
 
 The config lists readers by name. Each entry says which wire protocol to speak and where:
   - "gemini-interactions": Google's Interactions API (POST {base_url}/interactions, key in x-goog-api-key).
+  - "gemini-generate":     generateContent on Google's Agent Platform, which takes API keys where its Interactions
+                           API does not (POST {base_url}/publishers/google/models/{model}:streamGenerateContent).
   - "openai-responses":    OpenAI Responses API or a relay that speaks it (POST {base_url}/responses, Bearer key).
   - "anthropic":           Anthropic Messages API or a relay that speaks it (POST {base_url}/messages, x-api-key).
 Keys come from the entry ("api_key"), or from a file it names ("api_key_file"). The config is looked up at
@@ -14,7 +16,7 @@ from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
-type WireProtocol = Literal["gemini-interactions", "openai-responses", "anthropic"]
+type WireProtocol = Literal["gemini-interactions", "gemini-generate", "openai-responses", "anthropic"]
 PROTOCOLS: tuple[str, ...] = get_args(WireProtocol.__value__)
 
 
