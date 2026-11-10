@@ -242,7 +242,9 @@ def _client(protocol: str, base_url: str, key: str, credentials_file: str, proxy
         case _:
             if not (base := GOOGLE_BASE.fullmatch(base_url)):
                 raise RuntimeError(f"无法识别的 Google 接口地址：{base_url}")
-            options = genai_types.HttpOptions(api_version=base["version"], timeout=int(timeout * 1000), client_args={"proxy": proxy or None, "trust_env": False})
+            # attempts counts the first request: 1 turns off the retries the Interactions client makes by default.
+            options = genai_types.HttpOptions(api_version=base["version"], timeout=int(timeout * 1000), client_args={"proxy": proxy or None, "trust_env": False},
+                                              retry_options=genai_types.HttpRetryOptions(attempts=1))
             if base["project"]:
                 # google-auth leaves the parameters of this classmethod unannotated.
                 credentials = Credentials.from_authorized_user_file(credentials_file, [CLOUD_PLATFORM]) if credentials_file else None  # pyright: ignore[reportUnknownMemberType]

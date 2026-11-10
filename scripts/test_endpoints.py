@@ -32,6 +32,7 @@ class GoogleClientTest(unittest.TestCase):
         self.assertEqual((vertex.kwargs["project"], vertex.kwargs["location"], vertex.kwargs["credentials"]), ("p", "global", "creds"))
         options = keyed.kwargs["http_options"]
         self.assertEqual((keyed.kwargs["api_key"], options.base_url, options.api_version), ("k", "https://generativelanguage.googleapis.com", "v1beta"))
+        self.assertEqual(vertex.kwargs["http_options"].retry_options.attempts, 1)
 
 
 if __name__ == "__main__":
