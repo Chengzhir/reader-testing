@@ -6,3 +6,4 @@ reply_*.md
 consult_images/
 out/
 units.json
+.venv/

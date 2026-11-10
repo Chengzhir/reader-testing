@@ -10,7 +10,7 @@
 
 ## 安装
 
-把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。脚本只用 Python 标准库，需要 Python 3.15 或更新的版本：脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式。
+把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。读者测试、文风审读与征询意见的脚本只用 Python 标准库，需要 Python 3.15 或更新的版本：脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式。生成 OAuth 凭据的 `google_oauth.py` 另需 Google 的 google-auth-oauthlib，见“配置读者模型”一节。
 
 ## 配置读者模型
 
@@ -28,7 +28,7 @@
 
 1. 在 Google Cloud 控制台的 Google Auth Platform 里，为同一个项目创建一个“桌面应用”类型的 OAuth 客户端，下载它的 JSON 文件。
 2. 应用的发布状态为“测试”时，在“目标对象”里把要用的 Google 账号加为测试用户。
-3. 在 `scripts` 目录下运行 `python google_oauth.py <读者名> <下载的 JSON 文件>`。脚本在浏览器里打开授权页面，授权完成后把凭据写进这个读者的 `credentials_file`。几个读者使用同一个凭据文件时，运行一次即可。
+3. 在 `scripts` 目录下运行 `uv run google_oauth.py <读者名> <下载的 JSON 文件>`，uv 按脚本开头的声明装好 google-auth-oauthlib；不用 uv 时，先执行 `pip install google-auth-oauthlib`，再用 `python` 运行。脚本在浏览器里打开授权页面，授权完成后把凭据写进这个读者的 `credentials_file`。几个读者使用同一个凭据文件时，运行一次即可。
 
 发布状态为“测试”时，Google 发出的刷新令牌 7 天后失效，失效以后脚本提示重新运行 `google_oauth.py`。把应用发布为正式状态后重新授权，刷新令牌就没有这个期限。已经装有 gcloud 的，也可以把 `credentials_file` 指向 `gcloud auth application-default login` 写出的文件，两者格式相同。凭据文件里有客户端密钥与刷新令牌，与 API 密钥一样不要公开。
 

@@ -240,6 +240,6 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 - `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择读者，默认为 `gemini`；`--model` 换用这个读者接口上的另一个模型；不指定 `--effort` 时，推理强度依次取所选模型的 `chat_effort` 与 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选读者使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；上一轮由另一个模型回答时，脚本发送全部对话历史；所选读者使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
 - `scripts/endpoints.py`、`scripts/models.py`：读取配置文件、以 OAuth 凭据换取访问令牌，以及四种协议的流式调用。
-- `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，步骤见 README。
+- `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，浏览器授权由 Google 的 google-auth-oauthlib 完成，用 `uv run` 运行，步骤见 README。
 - `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`：回归测试。在 `scripts` 目录下运行 `python -m unittest test_reader_test test_consult test_endpoints`。
-- `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。
+- `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。检查使用技能目录下的 `.venv`，其中装有 google-auth-oauthlib，供解析 `google_oauth.py` 的导入：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv google-auth-oauthlib`。
