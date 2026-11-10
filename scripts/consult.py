@@ -213,7 +213,8 @@ def main() -> None:
     body = interactions_body(entry, conv, effort, a.search) if entry["protocol"] == "gemini-interactions" else history_body(entry, conv, effort, a.search)
     started = time.time()
     try:
-        reply = models.stream(entry, body)
+        # A long background generation can be looked up at Google by this id while the script waits.
+        reply = models.stream(entry, body, on_start=lambda created: print(f"[interaction {created}]", file=sys.stderr, flush=True))
     except (models.Retryable, RuntimeError) as e:
         sys.exit(f"{a.reader}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:

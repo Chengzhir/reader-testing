@@ -31,7 +31,7 @@ def texts(segments: Iterable[Segment]) -> list[str]:
 
 def sse(*events: Event) -> Callable[..., Iterator[Event]]:
     """A stand-in for models._sdk_events that streams events."""
-    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
         yield from events
     return fake
 
@@ -52,7 +52,7 @@ def capture(protocol: WireProtocol, segments: list[Segment], effort: str | None 
     """Run one call against a fake SDK and return the body handed to it."""
     sent: dict[str, Any] = {}
 
-    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
         sent.update(body)
         yield from (ANSWERS[protocol], ENDINGS[protocol])
 
@@ -90,7 +90,7 @@ class StreamTest(unittest.TestCase):
         created: Event = {"event_type": "interaction.created", "interaction": {"id": "ix"}}
         text: Event = {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "答"}}
 
-        def cut(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+        def cut(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
             started.append("ix")
             yield created
             raise models.GeminiNextGenAPIClientError("peer closed connection without sending complete message body")
@@ -112,7 +112,7 @@ class StreamTest(unittest.TestCase):
 
     def test_an_sdk_error_with_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(self) -> None:
         for code, kind in [(502, models.Retryable), (403, RuntimeError)]:
-            def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], code: int = code) -> Iterator[Event]:
+            def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None, code: int = code) -> Iterator[Event]:
                 raise StatusError(code)
             with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(kind, "Insufficient"):
                 models.call(entry("anthropic"), [("读", False)], None)
@@ -216,7 +216,7 @@ class RefusalTest(unittest.TestCase):
         sent: list[dict[str, Any]] = []
         refusal: Event = {"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "reasoning_extraction"}}}
 
-        def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+        def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
             sent.append(body)
             yield from (refusal, ENDINGS["anthropic"])
 

@@ -265,7 +265,7 @@ def _create(method: Callable[..., Any], body: Body) -> Any:
     return method(**known, **({"extra_body": extra} if extra else {}))
 
 
-def _sdk_events(entry: Entry, body: Body, timeout: float, started: list[str]) -> Iterator[Event]:
+def _sdk_events(entry: Entry, body: Body, timeout: float, started: list[str], on_start: Callable[[str], None] | None = None) -> Iterator[Event]:
     """The provider's stream as event dicts; started receives the id of a background interaction once it exists."""
     client = _sdk(entry, timeout)
     match entry["protocol"]:
@@ -280,6 +280,8 @@ def _sdk_events(entry: Entry, body: Body, timeout: float, started: list[str]) ->
         interaction: dict[str, Any] = data.get("interaction") or {}
         if data.get("event_type") == "interaction.created" and isinstance(created := interaction.get("id"), str):
             started.append(created)
+            if on_start:
+                on_start(created)
         yield data
 
 
@@ -301,20 +303,21 @@ SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClie
 REPLAYS = 3
 
 
-def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
-    reply = _streamed(entry, body, timeout)
+def stream(entry: Entry, body: Body, timeout: float = 1800, on_start: Callable[[str], None] | None = None) -> Reply:
+    """on_start receives the id of a background interaction as soon as Google has created it."""
+    reply = _streamed(entry, body, timeout, on_start)
     # Google has marked a background interaction completed with no output and no usage at all.
     if not reply.text and not reply.refusal:
         raise Retryable("回答已结束，但没有正文" + (f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""))
     return reply
 
 
-def _streamed(entry: Entry, body: Body, timeout: float) -> Reply:
+def _streamed(entry: Entry, body: Body, timeout: float, on_start: Callable[[str], None] | None) -> Reply:
     read = READERS[entry["protocol"]]
     started: list[str] = []
     try:
         try:
-            return read(_sdk_events(entry, body, timeout, started))
+            return read(_sdk_events(entry, body, timeout, started, on_start))
         except (Retryable, *SDK_ERRORS) as cut:
             if not started:
                 raise

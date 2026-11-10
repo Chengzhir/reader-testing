@@ -27,7 +27,7 @@ Q2: Message = {"role": "user", "text": "q2"}
 
 
 def read(protocol: WireProtocol, *events: Event) -> models.Reply:
-    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
+    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
         yield from events
     with mock.patch.object(models, "_sdk_events", fake):
         return models.stream(entry(protocol), {})
@@ -136,7 +136,7 @@ def run(*argv: str, replies: list[models.Reply]) -> list[dict[str, Any]]:
     sent: list[dict[str, Any]] = []
     queue = iter(replies)
 
-    def stream(entry: Entry, body: dict[str, Any]) -> models.Reply:
+    def stream(entry: Entry, body: dict[str, Any], **options: Any) -> models.Reply:
         sent.append(body)
         return next(queue)
 
