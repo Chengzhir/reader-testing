@@ -9,6 +9,7 @@ import functools
 import inspect
 import json
 import re
+import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
@@ -18,8 +19,8 @@ import httpx2
 import openai
 from google import genai
 from google.auth.exceptions import RefreshError
-from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+from google.genai._interactions import GeminiNextGenAPIClientError
 from google.oauth2.credentials import Credentials
 
 from endpoints import Entry
@@ -273,10 +274,21 @@ def _failure(error: Exception) -> Exception:
     return Retryable(f"{type(error).__name__}: {error}")
 
 
-SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, genai_errors.APIError, httpx2.HTTPError, OSError)
+# The Interactions client raises its own error classes, which google-genai exports only from _interactions.
+SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClientError, httpx2.HTTPError, OSError)
+# How many times a background interaction whose stream was cut is read again before the cut is reported.
+REPLAYS = 3
 
 
 def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
+    reply = _streamed(entry, body, timeout)
+    # Google has marked a background interaction completed with no output and no usage at all.
+    if not reply.text and not reply.refusal:
+        raise Retryable("回答已结束，但没有正文")
+    return reply
+
+
+def _streamed(entry: Entry, body: Body, timeout: float) -> Reply:
     read = READERS[entry["protocol"]]
     started: list[str] = []
     try:
@@ -285,11 +297,16 @@ def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
         except (Retryable, *SDK_ERRORS) as cut:
             if not started:
                 raise
-            # A background interaction goes on at Google after the stream is cut; read it again rather than start another.
+            last: Exception = cut
+        # A background interaction goes on at Google after its stream is cut. It is read again from the start rather
+        # than started again; each reading gets as far as the generation has got.
+        for attempt in range(1, REPLAYS + 1):
+            time.sleep(5 * attempt)
             try:
                 return read(_replay(entry, started[0], timeout))
-            except (Retryable, *SDK_ERRORS):
-                raise cut from None
+            except (Retryable, *SDK_ERRORS) as again:
+                last = again
+        raise Retryable(f"{type(last).__name__}: {last}（后台 Interaction {started[0]} 可能仍在 Google 那边生成）") from None
     except SDK_ERRORS as e:
         raise _failure(e) from None
     except RefreshError as e:

@@ -32,6 +32,11 @@ ENDINGS: dict[WireProtocol, Event] = {
     "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}},
     "anthropic": {"type": "message_stop"},
 }
+ANSWERS: dict[WireProtocol, Event] = {
+    "openai-responses": {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "答"},
+    "gemini-interactions": {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "答"}},
+    "anthropic": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "答"}},
+}
 
 
 def capture(protocol: WireProtocol, segments: list[Segment], effort: str | None = "high", **extra: Any) -> dict[str, Any]:
@@ -40,7 +45,7 @@ def capture(protocol: WireProtocol, segments: list[Segment], effort: str | None 
 
     def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
         sent.update(body)
-        yield ENDINGS[protocol]
+        yield from (ANSWERS[protocol], ENDINGS[protocol])
 
     with mock.patch.object(models, "_sdk_events", fake):
         models.call(entry(protocol, **extra), segments, effort)
@@ -56,10 +61,11 @@ class StatusError(models.anthropic.AnthropicError):
 
 
 class StreamTest(unittest.TestCase):
-    def test_a_stream_that_stops_before_its_closing_event_is_a_failed_exchange(self) -> None:
+    def test_a_stream_that_stops_before_its_closing_event_or_brings_no_text_is_a_failed_exchange(self) -> None:
         for protocol in ENDINGS:
-            with mock.patch.object(models, "_sdk_events", sse()), self.assertRaises(models.Retryable):
-                models.call(entry(protocol), [("读", False)], None)
+            for events in [(), (ENDINGS[protocol],)]:
+                with mock.patch.object(models, "_sdk_events", sse(*events)), self.assertRaises(models.Retryable):
+                    models.call(entry(protocol), [("读", False)], None)
 
     def test_an_answer_stopped_at_the_output_limit_is_reported_and_not_returned(self) -> None:
         limits: dict[WireProtocol, list[Event]] = {
@@ -71,24 +77,29 @@ class StreamTest(unittest.TestCase):
             with mock.patch.object(models, "_sdk_events", sse(*events)), self.assertRaises(models.Truncated):
                 models.call(entry(protocol), [("读", False)], None)
 
-    def test_a_cut_background_interaction_is_read_again_from_google_instead_of_started_again(self) -> None:
+    def test_a_cut_background_interaction_is_read_again_from_google_until_it_completes(self) -> None:
         created: Event = {"event_type": "interaction.created", "interaction": {"id": "ix"}}
         text: Event = {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "答"}}
 
         def cut(entry: Entry, body: dict[str, Any], timeout: float, started: list[str]) -> Iterator[Event]:
             started.append("ix")
             yield created
-            raise OSError("connection reset")
+            raise models.GeminiNextGenAPIClientError("peer closed connection without sending complete message body")
 
         replays: list[str] = []
 
         def replay(entry: Entry, interaction_id: str, timeout: float) -> Iterator[Event]:
             replays.append(interaction_id)
-            yield from (created, text, ENDINGS["gemini-interactions"])
+            yield from (created, text)
+            if len(replays) > 1:
+                yield ENDINGS["gemini-interactions"]
 
-        with mock.patch.object(models, "_sdk_events", cut), mock.patch.object(models, "_replay", replay):
+        with mock.patch.object(models, "_sdk_events", cut), mock.patch.object(models, "_replay", replay), mock.patch.object(models.time, "sleep"):
             reply = models.call(entry("gemini-interactions"), [("读", False)], None)
-        self.assertEqual((reply.text, replays), ("答", ["ix"]))
+            with mock.patch.object(models, "REPLAYS", 1), self.assertRaisesRegex(models.Retryable, "Interaction ix"):
+                replays.clear()
+                models.call(entry("gemini-interactions"), [("读", False)], None)
+        self.assertEqual(reply.text, "答")
 
     def test_an_sdk_error_with_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(self) -> None:
         for code, kind in [(502, models.Retryable), (403, RuntimeError)]:
