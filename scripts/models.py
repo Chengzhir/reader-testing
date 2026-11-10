@@ -79,15 +79,21 @@ class _Parts:
 
 
 def _events(lines: Iterable[bytes]) -> Iterator[Event]:
-    # Google writes some errors, the recitation block among them, as a bare JSON line outside the SSE framing.
+    # Google writes some errors, the recitation block among them, as bare JSON outside the SSE framing: one line
+    # from the Interactions API, a pretty-printed array over several lines from Agent Platform.
+    bare = b""
     for raw in lines:
         line = raw.strip()
-        if line.startswith(b"data:"):
-            line = line[5:].strip()
-        elif not line.startswith(b"{"):
-            continue
-        if line and line != b"[DONE]":
-            yield json.loads(line)
+        if bare or line.startswith((b"{", b"[")):
+            bare += line
+            try:
+                found: object = json.loads(bare)
+            except json.JSONDecodeError:
+                continue
+            bare = b""
+            yield from cast(list[Event], found) if isinstance(found, list) else [cast(Event, found)]
+        elif line.startswith(b"data:") and (data := line[5:].strip()) and data != b"[DONE]":
+            yield json.loads(data)
 
 
 def _failed(error: object) -> Retryable:
@@ -259,6 +265,12 @@ def joined(segments: Iterable[Segment]) -> str:
     return "".join(text for text, _ in segments)
 
 
+def generate_config(effort: str | None) -> Body:
+    """Thought summaries are asked for only to keep bytes flowing: without them Google sends nothing while the
+    model thinks, and a long think ends with the connection closed before any response."""
+    return {"thinkingConfig": {"includeThoughts": True} | ({"thinkingLevel": effort} if effort else {})}
+
+
 def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> Body:
     """A body with segments as one user turn; cached marks the end of a prefix later calls reread (Anthropic only)."""
     model = entry["model"]
@@ -280,9 +292,7 @@ def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> 
                 body["generation_config"] = {"thinking_level": effort}
         case "gemini-generate":
             # The model is in the URL; Google caches a repeated prefix implicitly.
-            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}]}
-            if effort:
-                body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
+            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}], "generationConfig": generate_config(effort)}
     return body
 
 

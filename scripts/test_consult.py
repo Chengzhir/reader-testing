@@ -87,7 +87,7 @@ class BodyTest(unittest.TestCase):
         self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
         self.assertEqual(body["contents"][1]["parts"], [{"text": "a1"}])
         self.assertEqual((body["systemInstruction"], body["tools"]), ({"parts": [{"text": "规则"}]}, [{"googleSearch": {}}]))
-        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"thinkingLevel": "high"}})
+        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}})
         self.assertNotIn("model", body)
 
     def test_no_effort_leaves_the_thinking_settings_to_the_model(self) -> None:
@@ -125,6 +125,12 @@ class CitationTest(unittest.TestCase):
                       "usageMetadata": {"totalTokenCount": 9}})
         self.assertEqual((reply.text, reply.searches, reply.usage), ("甲乙。丙丁。", 2, {"totalTokenCount": 9}))
         self.assertEqual(reply.citations, (Citation(3, "https://d.example/", "d"),))
+
+    def test_an_error_agent_platform_prints_over_several_lines_fails_the_exchange_with_its_message(self) -> None:
+        body = (b'data: {"candidates": [{"content": {"parts": [{"text": "\\u7532"}]}}]}\n\n'
+                b'[{\n  "error": {\n    "code": 503,\n    "message": "The service is currently unavailable."\n  }\n}\n]\n')
+        with mock.patch.object(models, "_post", return_value=Response(body)), self.assertRaisesRegex(models.Retryable, "currently unavailable"):
+            models.stream(entry("gemini-generate"), {})
 
     def test_generate_content_without_a_normal_finish_is_a_failed_exchange(self) -> None:
         for ending in [{}, {"finishReason": "SAFETY"}]:

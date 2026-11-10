@@ -134,11 +134,10 @@ def history_body(entry: Entry, conv: list[Message], effort: str | None, search: 
     system, turns = split(conv)
     match protocol:
         case "gemini-generate":
-            body: models.Body = {"contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": content(m, protocol)} for m in turns]}
+            body: models.Body = {"contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": content(m, protocol)} for m in turns],
+                                 "generationConfig": models.generate_config(effort)}
             if system:
                 body["systemInstruction"] = {"parts": [{"text": system}]}
-            if effort:
-                body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
         case "anthropic":
             messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
             body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}

@@ -261,7 +261,7 @@ class CacheLayoutTest(unittest.TestCase):
         segments: list[Segment] = [("读", False)]
         self.assertNotIn("reasoning", capture("openai-responses", segments, effort=None))
         self.assertNotIn("generation_config", capture("gemini-interactions", segments, effort=None))
-        self.assertNotIn("generationConfig", capture("gemini-generate", segments, effort=None))
+        self.assertEqual(capture("gemini-generate", segments, effort=None)["generationConfig"], {"thinkingConfig": {"includeThoughts": True}})
 
     def test_generate_sends_one_user_turn_and_names_the_model_only_in_the_url(self) -> None:
         sent: dict[str, Any] = {}
@@ -273,7 +273,7 @@ class CacheLayoutTest(unittest.TestCase):
         with mock.patch.object(models, "_post", fake_post):
             models.call(entry("gemini-generate"), [("甲", True), ("乙", False)], "high")
         self.assertEqual(sent["contents"], [{"role": "user", "parts": [{"text": "甲乙"}]}])
-        self.assertEqual(sent["generationConfig"], {"thinkingConfig": {"thinkingLevel": "high"}})
+        self.assertEqual(sent["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}})
         self.assertEqual(sent["url"], "http://x/v1/publishers/google/models/m:streamGenerateContent?alt=sse")
         self.assertNotIn("model", sent)
 
