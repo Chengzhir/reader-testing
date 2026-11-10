@@ -93,11 +93,11 @@ class BodyTest(unittest.TestCase):
         self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
         self.assertEqual(body["contents"][1]["parts"], [{"text": "a1"}])
         self.assertEqual((body["systemInstruction"], body["tools"]), ({"parts": [{"text": "规则"}]}, [{"googleSearch": {}}]))
-        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}})
+        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
         self.assertNotIn("model", body)
 
     def test_no_effort_leaves_the_thinking_settings_to_the_model(self) -> None:
-        self.assertNotIn("generation_config", consult.interactions_body(GEMINI, [Q1], None, False))
+        self.assertNotIn("thinking_level", consult.interactions_body(GEMINI, [Q1], None, False)["generation_config"])
         claude = consult.history_body(entry("anthropic"), [Q1], None, False)
         self.assertFalse({"thinking", "output_config", "system", "tools"} & claude.keys())
 
@@ -193,7 +193,7 @@ class MainTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "安全分类器"):
             run("ask", "c", "m.md", replies=[models.Reply("", {}, refusal="reasoning_extraction")])
         conv = json.loads(Path("conv_c.json").read_text())
-        self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"thinking_level": "high"}, "系统指令"))
+        self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, "系统指令"))
         self.assertEqual([m["role"] for m in conv], ["system", "user", "assistant"])
 
     def test_a_model_chosen_for_one_turn_is_sent_and_recorded_with_the_answer(self) -> None:

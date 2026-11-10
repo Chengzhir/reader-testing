@@ -118,12 +118,11 @@ def interactions_body(entry: Entry, conv: list[Message], effort: str | None, sea
     previous = last.get("interaction_id") if last and last.get("model") == entry["model"] else None
     sent = turns[-1:] if previous else turns
     payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in sent]
-    body: models.Body = {"model": entry["model"], "input": payload, "store": True, "stream": True}
+    body: models.Body = {"model": entry["model"], "input": payload, "store": True, "stream": True,
+                         "generation_config": models.interactions_config(entry, effort)}
     # Google does not carry the system instruction over from the previous interaction.
     if system:
         body["system_instruction"] = system
-    if effort:
-        body["generation_config"] = {"thinking_level": effort}
     if previous:
         body["previous_interaction_id"] = previous
     if search:
@@ -137,7 +136,7 @@ def history_body(entry: Entry, conv: list[Message], effort: str | None, search: 
     match protocol:
         case "gemini-generate":
             body: models.Body = {"contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": content(m, protocol)} for m in turns],
-                                 "generationConfig": models.generate_config(effort)}
+                                 "generationConfig": models.generate_config(entry, effort)}
             if system:
                 body["systemInstruction"] = {"parts": [{"text": system}]}
         case "anthropic":

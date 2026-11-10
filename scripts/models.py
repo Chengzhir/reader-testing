@@ -46,6 +46,18 @@ class Reply:
     interaction_id: str | None = None
     searches: int = 0
     citations: tuple[Citation, ...] = ()
+    # Google's token for resuming an answer that reached the per-request decode limit.
+    continuation: str | None = None
+
+    def followed_by(self, rest: "Reply", cumulative_usage: bool) -> "Reply":
+        """This answer with the part decoded after it; rest's usage already counts this part when cumulative."""
+        usage = rest.usage if cumulative_usage else _summed(self.usage, rest.usage)
+        shifted = tuple(Citation(c.end + len(self.text), c.url, c.title) for c in rest.citations)
+        return Reply(self.text + rest.text, usage, rest.refusal, rest.interaction_id, self.searches + rest.searches, self.citations + shifted, rest.continuation)
+
+
+def _summed(a: Usage, b: Usage) -> Usage:
+    return {k: a.get(k, 0) + b.get(k, 0) if isinstance(b.get(k), int) and isinstance(a.get(k, 0), int) else b.get(k, a.get(k)) for k in a.keys() | b.keys()}
 
 
 class _Parts:
@@ -156,6 +168,9 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
                         parts.cite(ev.get("index"), note, note.get("end_index"))
             case {"event_type": "interaction.completed", "interaction": {"status": "failed" | "cancelled" as status}}:
                 raise Retryable(f"interaction {status}")
+            case {"event_type": "interaction.completed", "interaction": {"status": "requires_continuation", "continuation_token": str(token), "id": str(hop)} as interaction}:
+                text, citations = parts.assemble()
+                return Reply(text, interaction.get("usage") or {}, interaction_id=hop, searches=searches, citations=citations, continuation=token)
             case {"event_type": "interaction.completed", "interaction": {"status": "incomplete" | "requires_continuation" as status}}:
                 raise Truncated(f"interaction {status}")
             case {"event_type": "interaction.completed", "interaction": interaction}:
@@ -211,10 +226,12 @@ def _read_generate(events: Iterable[Event]) -> Reply:
     searches = 0
     usage: Usage = {}
     finish: str | None = None
+    token: str | None = None
     for ev in events:
         if "error" in ev:
             raise _failed(ev["error"])
         usage |= ev.get("usageMetadata") or {}
+        token = ev.get("continuationToken") or token
         candidates: list[dict[str, Any]] = ev.get("candidates") or []
         for candidate in candidates:
             content: dict[str, Any] = candidate.get("content") or {}
@@ -230,9 +247,9 @@ def _read_generate(events: Iterable[Event]) -> Reply:
             finish = reason or finish
     if finish is None:
         raise Retryable("stream ended before finishReason")
-    if finish == "MAX_TOKENS":
-        raise Truncated("finishReason MAX_TOKENS")
-    if finish != "STOP":
+    if finish == "MAX_TOKENS" or (finish == "CONTINUATION" and not token):
+        raise Truncated(f"finishReason {finish}")
+    if finish not in ("STOP", "CONTINUATION"):
         raise Retryable(f"finishReason {finish}")
     for support in supports:
         indices: list[int] = support.get("groundingChunkIndices") or []
@@ -242,7 +259,7 @@ def _read_generate(events: Iterable[Event]) -> Reply:
                 web: dict[str, Any] = sources[i].get("web") or {}
                 parts.cite(0, {"url": web.get("uri"), "title": web.get("title")}, segment.get("endIndex"))
     text, citations = parts.assemble()
-    return Reply(text, usage, searches=searches, citations=citations)
+    return Reply(text, usage, searches=searches, citations=citations, continuation=token if finish == "CONTINUATION" else None)
 
 
 def _google_auth(entry: Entry) -> dict[str, str]:
@@ -270,7 +287,7 @@ def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: 
     return opener(entry).open(request, timeout=timeout)
 
 
-def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
+def _exchange(entry: Entry, body: Body, timeout: float) -> Reply:
     try:
         url, headers, read = _wire(entry)
         with _post(entry, url, headers, body, timeout) as response:
@@ -283,14 +300,43 @@ def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
         raise Retryable(str(e)) from None
 
 
+def _resumed(entry: Entry, body: Body, reply: Reply, token: str) -> Body:
+    """The request that decodes on from where reply stopped, as Google's SDKs build it: a stored interaction is
+    resumed by its id without the input, and anything unstored is sent again with the token."""
+    if entry["protocol"] == "gemini-generate":
+        return body | {"continuationToken": token}
+    if body.get("store") is not False and reply.interaction_id:
+        return {k: v for k, v in body.items() if k != "input"} | {"previous_interaction_id": reply.interaction_id, "continuation_token": token}
+    return body | {"continuation_token": token}
+
+
+def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
+    """One answer; Google stops a long answer at the per-request decode limit and hands back a token to go on with."""
+    reply = _exchange(entry, body, timeout)
+    while (token := reply.continuation) is not None:
+        # An interaction's usage counts every hop so far; generateContent reports each hop on its own.
+        reply = reply.followed_by(_exchange(entry, _resumed(entry, body, reply, token), timeout), entry["protocol"] == "gemini-interactions")
+    return reply
+
+
 def joined(segments: Iterable[Segment]) -> str:
     return "".join(text for text, _ in segments)
 
 
-def generate_config(effort: str | None) -> Body:
+# The largest max_output_tokens Google accepts for Gemini 4; beyond its per-request decode limit an answer goes on
+# by continuation, so a long think does not end the answer.
+GEMINI_MAX_OUTPUT = 1_048_576
+
+
+def generate_config(entry: Entry, effort: str | None) -> Body:
     """Thought summaries are asked for only to keep bytes flowing: without them Google sends nothing while the
     model thinks, and a long think ends with the connection closed before any response."""
-    return {"thinkingConfig": {"includeThoughts": True} | ({"thinkingLevel": effort} if effort else {})}
+    thinking = {"includeThoughts": True} | ({"thinkingLevel": effort} if effort else {})
+    return {"thinkingConfig": thinking, "maxOutputTokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT)}
+
+
+def interactions_config(entry: Entry, effort: str | None) -> Body:
+    return {"max_output_tokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT)} | ({"thinking_level": effort} if effort else {})
 
 
 def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> Body:
@@ -309,12 +355,10 @@ def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> 
             if effort:
                 body["reasoning"] = {"effort": effort}
         case "gemini-interactions":
-            body = {"model": model, "input": joined(segments), "store": False, "stream": True}
-            if effort:
-                body["generation_config"] = {"thinking_level": effort}
+            body = {"model": model, "input": joined(segments), "store": False, "stream": True, "generation_config": interactions_config(entry, effort)}
         case "gemini-generate":
             # The model is in the URL; Google caches a repeated prefix implicitly.
-            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}], "generationConfig": generate_config(effort)}
+            body = {"contents": [{"role": "user", "parts": [{"text": joined(segments)}]}], "generationConfig": generate_config(entry, effort)}
     return body
 
 

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -70,6 +71,42 @@ class StreamTest(unittest.TestCase):
         for protocol, events in limits.items():
             with mock.patch.object(models, "_post", return_value=sse(*events)), self.assertRaises(models.Truncated):
                 models.call(entry(protocol), [("读", False)], None)
+
+    def test_an_answer_at_the_decode_limit_goes_on_from_googles_token(self) -> None:
+        first: dict[WireProtocol, Event] = {
+            "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"id": "hop-1", "status": "requires_continuation", "continuation_token": "tok", "usage": {"total_output_tokens": 1}}},
+            "gemini-generate": {"candidates": [{"finishReason": "CONTINUATION"}], "continuationToken": "tok", "usageMetadata": {"candidatesTokenCount": 1}},
+        }
+        last: dict[WireProtocol, Event] = {
+            "gemini-interactions": {"event_type": "interaction.completed", "interaction": {"id": "hop-2", "status": "completed", "usage": {"total_output_tokens": 3}}},
+            "gemini-generate": {"candidates": [{"finishReason": "STOP"}], "usageMetadata": {"candidatesTokenCount": 2}},
+        }
+        text: dict[WireProtocol, Callable[[str], Event]] = {
+            "gemini-interactions": lambda t: {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": t}},
+            "gemini-generate": lambda t: {"candidates": [{"content": {"parts": [{"text": t}]}}]},
+        }
+        cases: list[tuple[WireProtocol, bool | None]] = [("gemini-interactions", True), ("gemini-interactions", False), ("gemini-generate", None)]
+        for protocol, store in cases:
+            sent: list[dict[str, Any]] = []
+            queue = iter([sse(text[protocol]("前半"), first[protocol]), sse(text[protocol]("后半"), last[protocol])])
+
+            def fake_post(entry: Entry, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> Response:
+                sent.append(body)
+                return next(queue)
+
+            body = models.one_turn_body(entry(protocol), [("读", False)], None) | ({} if store is None else {"store": store})
+            with mock.patch.object(models, "_post", fake_post):
+                reply = models.stream(entry(protocol), body)
+            self.assertEqual(reply.text, "前半后半")
+            match protocol, store:
+                case "gemini-interactions", True:
+                    self.assertEqual(sent[1], {k: v for k, v in body.items() if k != "input"} | {"previous_interaction_id": "hop-1", "continuation_token": "tok"})
+                    self.assertEqual(reply.usage, {"total_output_tokens": 3})
+                case "gemini-interactions", _:
+                    self.assertEqual(sent[1], body | {"continuation_token": "tok"})
+                case _:
+                    self.assertEqual(sent[1], body | {"continuationToken": "tok"})
+                    self.assertEqual(reply.usage, {"candidatesTokenCount": 3})
 
     def test_a_bare_json_error_line_from_google_fails_the_exchange_with_its_message(self) -> None:
         body = (b'data: {"event_type": "interaction.created", "interaction": {"id": "i"}}\n\n'
@@ -266,13 +303,13 @@ class CacheLayoutTest(unittest.TestCase):
         self.assertEqual((r["input"], r["reasoning"], r["stream"]), (models.joined(segments), {"effort": "high"}, True))
         g = capture("gemini-interactions", segments)
         self.assertEqual((g["input"], g["generation_config"], g["stream"], g["store"]),
-                         (models.joined(segments), {"thinking_level": "high"}, True, False))
+                         (models.joined(segments), {"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, True, False))
 
     def test_no_effort_leaves_the_thinking_level_to_the_model(self) -> None:
         segments: list[Segment] = [("读", False)]
         self.assertNotIn("reasoning", capture("openai-responses", segments, effort=None))
-        self.assertNotIn("generation_config", capture("gemini-interactions", segments, effort=None))
-        self.assertEqual(capture("gemini-generate", segments, effort=None)["generationConfig"], {"thinkingConfig": {"includeThoughts": True}})
+        self.assertNotIn("thinking_level", capture("gemini-interactions", segments, effort=None)["generation_config"])
+        self.assertEqual(capture("gemini-generate", segments, effort=None)["generationConfig"], {"thinkingConfig": {"includeThoughts": True}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
 
     def test_generate_sends_one_user_turn_and_names_the_model_only_in_the_url(self) -> None:
         sent: dict[str, Any] = {}
@@ -284,7 +321,7 @@ class CacheLayoutTest(unittest.TestCase):
         with mock.patch.object(models, "_post", fake_post):
             models.call(entry("gemini-generate"), [("甲", True), ("乙", False)], "high")
         self.assertEqual(sent["contents"], [{"role": "user", "parts": [{"text": "甲乙"}]}])
-        self.assertEqual(sent["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}})
+        self.assertEqual(sent["generationConfig"], {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}, "maxOutputTokens": models.GEMINI_MAX_OUTPUT})
         self.assertEqual(sent["url"], "http://x/v1/publishers/google/models/m:streamGenerateContent?alt=sse")
         self.assertNotIn("model", sent)
 

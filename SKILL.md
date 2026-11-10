@@ -224,6 +224,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 | `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |
 | `credentials_file` | 仅两种 Google 协议：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
 | `cache_ttl` | 仅 Anthropic 协议：`5m` 或 `1h`，见“多次调用之间的缓存”一节 |
+| `max_tokens` | 可选，输出上限（含思考）。Anthropic 协议默认 64000；两种 Google 协议默认 1048576，即 Gemini 4 接受的最大值。Gemini 的回答超过 Google 每次请求的生成上限时，Google 返回续接令牌，脚本按 Google 官方 SDK 的做法带上令牌接着请求，把各段接成一个回答：保存过的 Interaction 以它的 ID 接续，不再发送输入；没有保存的，连同原来的输入重发 |
 | `prompt` | 可选，追加在每个人设末尾的附加指令，用于仅针对某个模型族的要求；不写入人设文件，以免影响其他模型族。示例配置为 GPT 读者设置了这一字段：GPT 回答开放题时常常只列出它认为文章未回答的问题，不给出自己的看法。经实测，加上这段指令后，GPT 的意见篇幅增加约一半，多出的是读者自己的判断与补充方案。Gemini（实测时为 gemini-4-argon）与 Claude 在同样的测试中本来就给出自己的看法，因此只为 GPT 设置 |
 | `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量 |
 
