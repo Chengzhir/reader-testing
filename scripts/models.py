@@ -5,13 +5,16 @@ events into a Reply. Streaming keeps relay gateways from closing a request that 
 minutes, which a long-thinking model does when not streamed. Gemini runs as a background interaction: Google
 carries the generation on past its per-request limits, and a stream cut on the way is read again from Google.
 """
+import base64
 import functools
 import inspect
 import json
+import mimetypes
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import anthropic
@@ -23,12 +26,28 @@ from google.genai import types as genai_types
 from google.genai._interactions import GeminiNextGenAPIClientError
 from google.oauth2.credentials import Credentials
 
-from endpoints import Entry
+from endpoints import Entry, WireProtocol
+
+
+@dataclass(frozen=True, slots=True)
+class Media:
+    """A file the model reads as it is, sent inline with the MIME type its extension gives."""
+    path: str
+    mime: str
+
+    @classmethod
+    def of(cls, path: str | Path) -> Media:
+        mime = mimetypes.guess_type(path)[0]
+        if not mime:
+            raise ValueError(f"无法从扩展名判断 {path} 的文件类型")
+        return cls(str(path), mime)
+
 
 type Event = dict[str, Any]
 type Usage = dict[str, Any]
 type Body = dict[str, Any]
-type Segment = tuple[str, bool]
+type Piece = str | Media
+type Segment = tuple[Piece, bool]
 type StreamReader = Callable[[Iterable[Event]], Reply]
 
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
@@ -313,8 +332,48 @@ def _streamed(entry: Entry, body: Body, timeout: float) -> Reply:
         raise RuntimeError(f"Google 凭据刷新失败：{e}。刷新令牌被撤销时，在 scripts 目录下运行 uv run google_oauth.py 重新授权。") from None
 
 
-def joined(segments: Iterable[Segment]) -> str:
-    return "".join(text for text, _ in segments)
+# OpenAI takes audio by format name, which for these two differs from the MIME subtype.
+AUDIO_FORMATS = {"mpeg": "mp3", "x-wav": "wav"}
+
+
+def part(piece: Piece, protocol: WireProtocol, role: str = "user") -> Body:
+    """A piece of a message as the protocol's content part: text, or a file inline in base64 by its MIME type."""
+    if isinstance(piece, str):
+        if protocol == "openai-responses":
+            return {"type": "output_text" if role == "assistant" else "input_text", "text": piece}
+        return {"type": "text", "text": piece}
+    raw = Path(piece.path).read_bytes()
+    data = base64.b64encode(raw).decode()
+    kind, _, subtype = piece.mime.partition("/")
+    match protocol:
+        case "gemini-interactions":
+            return {"type": kind if kind in ("image", "audio", "video") else "document", "mime_type": piece.mime, "data": data}
+        case "anthropic" if kind == "image":
+            return {"type": "image", "source": {"type": "base64", "media_type": piece.mime, "data": data}}
+        case "anthropic" if piece.mime == "application/pdf":
+            return {"type": "document", "source": {"type": "base64", "media_type": piece.mime, "data": data}}
+        case "anthropic" if kind == "text":
+            return {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": raw.decode()}}
+        case "anthropic":
+            raise ValueError(f"Anthropic 的接口不接受 {piece.mime} 类型的文件：{piece.path}")
+        case "openai-responses" if kind == "image":
+            return {"type": "input_image", "image_url": f"data:{piece.mime};base64,{data}"}
+        case "openai-responses" if kind == "audio":
+            return {"type": "input_audio", "input_audio": {"data": data, "format": AUDIO_FORMATS.get(subtype, subtype)}}
+        case "openai-responses":
+            return {"type": "input_file", "filename": Path(piece.path).name, "file_data": f"data:{piece.mime};base64,{data}"}
+
+
+def merged(segments: Iterable[Segment]) -> list[Segment]:
+    """Adjacent text segments joined into one; a cached segment still ends where it ended."""
+    out: list[Segment] = []
+    for piece, cached in segments:
+        match out:
+            case [*_, (str(text), False)] if isinstance(piece, str):
+                out[-1] = (text + piece, cached)
+            case _:
+                out.append((piece, cached))
+    return out
 
 
 def interactions_config(entry: Entry, effort: str | None) -> Body:
@@ -323,22 +382,24 @@ def interactions_config(entry: Entry, effort: str | None) -> Body:
 
 def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> Body:
     """A body with segments as one user turn; cached marks the end of a prefix later calls reread (Anthropic only)."""
-    model = entry["model"]
-    match entry["protocol"]:
+    model, protocol = entry["model"], entry["protocol"]
+    match protocol:
         case "anthropic":
             ttl = entry.get("cache_ttl")
             marker = {"type": "ephemeral"} | ({"ttl": "1h"} if ttl == "1h" else {})
-            blocks = [{"type": "text", "text": text} | ({"cache_control": marker} if cached and ttl else {}) for text, cached in segments]
+            blocks = [part(piece, protocol) | ({"cache_control": marker} if cached and ttl else {}) for piece, cached in segments]
             body: Body = {"model": model, "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": [{"role": "user", "content": blocks}]}
             if effort:
                 body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
         case "openai-responses":
-            body = {"model": model, "input": joined(segments), "stream": True}
+            parts = [part(piece, protocol) for piece, _ in merged((piece, False) for piece, _ in segments)]
+            body = {"model": model, "input": [{"type": "message", "role": "user", "content": parts}], "stream": True}
             if effort:
                 body["reasoning"] = {"effort": effort}
         case "gemini-interactions":
-            # Background interactions must be stored.
-            body = {"model": model, "input": joined(segments), "store": True, "background": True, "stream": True,
+            # Agent Platform reads an input array only as steps. Background interactions must be stored.
+            parts = [part(piece, protocol) for piece, _ in merged((piece, False) for piece, _ in segments)]
+            body = {"model": model, "input": [{"type": "user_input", "content": parts}], "store": True, "background": True, "stream": True,
                     "generation_config": interactions_config(entry, effort)}
     return body
 

@@ -3,12 +3,13 @@
 # requires-python = ">=3.15"
 # dependencies = ["anthropic>=2.8", "openai>=3.49", "google-genai>=3.1"]
 # ///
-"""Reader testing: split a text into units, run model readers over it, print what to score."""
+"""Reader testing: split a material into units, run model readers over it, print what to score."""
 import argparse
 import json
+import mimetypes
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
@@ -16,64 +17,59 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 import endpoints
 import models
 from endpoints import Entry
-from models import Segment, Usage
+from models import Media, Segment, Usage
 
 END, CLOSE = "。！？!?", "”’」』）)\"'"
+# A Markdown image on a line of its own: ![alt](path "title").
+IMAGE_LINE = re.compile(r'!\[[^\]]*\]\(\s*<?([^)>\s]+)>?(?:\s+"[^"]*")?\s*\)')
 
 RULES = """你是一位读者，背景如下：
 {persona}
-只用这个背景里会有的知识和文中写出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
+只用这个背景里会有的知识和材料里给出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
 FIELDS = """bindings：这个单元里每个指向别处的指称语（代词，省略了的主语或宾语，“这/该/前者”一类，编号、下标、长度、顺序一类关系名词，简称与标签），每项写 expression 与 means（它指什么；省略的成分写出补出的词）；无法确定所指时，means 写出几种候选，并加 unsure: true。
 belief：读到这里，你认为文章在讲什么、所描述的对象此刻处于什么状态，一两句话。
 revised：这个单元是否推翻了你之前的理解；推翻了就写之前以为什么、现在是什么，否则写 null。
 expect：你预计下一句会讲什么。
 outside_knowledge：理解这个单元时用到的外部知识，每项一句。"""
-WHOLE_HEAD = """下面是一篇文字的全文，每个单元前标了编号：
-{text}
-
-读完后只输出一个 JSON 对象，字段：restatement（用自己的话按顺序复述全文讲的机制或要点）；bindings（全文所有指向别处的指称语，每项写 unit、expression、means；无法确定所指时，means 写出几种候选，并加 unsure: true）；reread（你读的时候需要回溯前文的位置，每项写 unit 与 why）；outside_knowledge（每项写 unit 与 fact）；answers（每项写 q 与 a）。
+MATERIAL_HEAD = "下面是一份材料，按顺序分成带编号的单元：\n"
+WHOLE_TASK = """
+读完后只输出一个 JSON 对象，字段：restatement（用自己的话按顺序复述材料讲的机制或要点）；bindings（材料里所有指向别处的指称语，每项写 unit、expression、means；无法确定所指时，means 写出几种候选，并加 unsure: true）；reread（你读的时候需要回溯前文的位置，每项写 unit 与 why）；outside_knowledge（每项写 unit 与 fact）；answers（每项写 q 与 a）。{visual}
 {questions}
 
 """
 WHOLE_PERSONA = """你的读者背景如下：
 {persona}
-只用这个背景里会有的知识和文中写出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
+只用这个背景里会有的知识和材料里给出的内容来理解；用到这两者以外的知识时，写进 outside_knowledge。{judging}"""
 # Readers who judge the content answer questions only: filling the comprehension fields first took most of a
 # reader's output and left the opinions thin.
-REVIEW_HEAD = """下面是一篇文字的全文，每个单元前标了编号：
-{text}
-
-读完后只输出一个 JSON 对象，字段：answers（每项写 q 与 a）。
+REVIEW_TASK = """
+读完后只输出一个 JSON 对象，字段：answers（每项写 q 与 a）。{visual}
 {questions}
 
 """
+# Only for a material with files. A part of a picture can point elsewhere as words do; and models misread lines,
+# arrows and small print, so the visual fact a reader went by shows what to check in the original.
+VISUAL_BINDINGS = "不是文字的单元里起同样指向作用的成分也列进 bindings，expression 写出它是什么、在单元里的什么位置。"
+VISUAL_FACTS = "回答或判断依赖图中的视觉关系时，写出你看到的视觉事实与它的位置。"
 REVIEW_PERSONA = """你的读者背景如下：
 {persona}
 所有问题都按你自己的知识、立场与目的回答。"""
-JUDGING = "不评价文章写得好不好，只报告你此刻的理解。"
-JUDGING_OPEN = "opinions 以外的字段不评价文章写得好不好，只报告你此刻的理解；opinions 以你自己的知识、立场与目的为准回答。"
+JUDGING = "不评价材料的好坏，只报告你此刻的理解。"
+JUDGING_OPEN = "opinions 以外的字段不评价材料的好坏，只报告你此刻的理解；opinions 以你自己的知识、立场与目的为准回答。"
 # Multi-call modes put what every call of a run shares first and the unit number last, so the shared
 # text forms a prefix that a cache can serve.
 INC_HEAD = RULES + """
 你在逐句读一篇文章。下面是已经读过的部分和刚读到的单元。只根据这些作答，不猜后文。
 已读：
 """
-INC_TAIL = """刚读到（第 {k} 个单元）：
-{unit}
-
-只输出一个 JSON 对象，字段：
-""" + FIELDS
+INC_NOW = "刚读到（第 {k} 个单元）：\n"
+INC_ASK = "只输出一个 JSON 对象，字段：\n" + FIELDS
 NOTES_HEAD = RULES + """
 你在逐句读一篇文章，但看不到已读的原文，只有你自己记的笔记（最多 {cap} 条，每条一句）。理解刚读到的单元时，如果非回溯前文不可，可以按编号申请查阅已读的单元，每读一个新单元至多申请 {lookback} 个；申请会被记录，非必要不要申请。
 你的笔记：
 """
-NOTES_TAIL = """{notes}
-{recalled}刚读到（第 {k} 个单元，共 {n} 个）：
-{unit}
-
-{offer}只输出一个 JSON 对象，字段：
-""" + FIELDS + """
-notes：更新后的笔记，至多 {cap} 条，留下后面还会用到的内容。"""
+NOTES_NOW = "刚读到（第 {k} 个单元，共 {n} 个）：\n"
+NOTES_ASK = "{offer}只输出一个 JSON 对象，字段：\n" + FIELDS + "\nnotes：更新后的笔记，至多 {cap} 条，留下后面还会用到的内容。"
 OFFER = '需要查阅时，只输出 {{"lookback": [编号], "why": "为什么"}}，这一步还能申请 {budget} 个单元。否则'
 NO_OFFER = "这一步不能申请查阅。"
 RECALL = RULES + """
@@ -102,6 +98,9 @@ class Key(TypedDict, total=False):
 
 type Parsed = dict[str, Any]
 type Mode = Literal["whole", "review", "incremental", "notes"]
+# A unit is a sentence-like piece of text, or a file read as it is; units.json keeps a file as {"file": path}.
+type Unit = str | Media
+type StoredUnit = str | dict[str, str]
 
 
 class Step(TypedDict):
@@ -142,8 +141,9 @@ def sentences(par: str) -> list[str]:
     return out + ([cur.strip()] if cur.strip() else [])
 
 
-def split_units(text: str) -> list[str]:
-    units: list[str] = []
+def split_units(text: str, base: Path = Path()) -> list[Unit]:
+    """Sentences, list items, table rows, code blocks and image lines; an image line naming a local file is that file."""
+    units: list[Unit] = []
     para: list[str] = []
     fence: list[str] | None = None
 
@@ -164,6 +164,10 @@ def split_units(text: str) -> list[str]:
             fence = [line]
         elif not s:
             flush()
+        elif image := IMAGE_LINE.fullmatch(s):
+            flush()
+            target = base / image[1]
+            units.append(Media.of(target.resolve()) if target.is_file() else s)
         elif re.match(r"#{1,6}\s", s) or s.startswith("|"):
             flush()
             if not re.fullmatch(r"\|[\s:|-]+\|?", s):
@@ -223,10 +227,6 @@ def ask_json(entry: Entry, segments: Iterable[Segment]) -> tuple[Parsed, list[Us
         return parsed, usages
 
 
-def numbered(units: list[str], ks: Iterable[int]) -> str:
-    return "\n".join(f"[{k}] {units[k - 1]}" for k in ks) or "（无）"
-
-
 def questions(key: Key) -> str:
     qs = [q["q"] for q in key.get("questions", [])]
     return ("另外回答这些问题（answers 里逐题写）：\n" + "\n".join(f"- {q}" for q in qs)) if qs else "answers 写空数组。"
@@ -245,14 +245,39 @@ def judging(key: Key) -> str:
     return JUDGING_OPEN if key.get("open_questions") else JUDGING
 
 
-def whole_prompt(units: list[str], persona: str, key: Key, cache_head: bool) -> list[Segment]:
-    head = WHOLE_HEAD.format(text=numbered(units, range(1, len(units) + 1)), questions=questions(key) + open_questions(key))
-    return [(head, cache_head), (WHOLE_PERSONA.format(persona=persona, judging=judging(key)), False)]
+def has_files(units: Iterable[Unit]) -> bool:
+    return any(isinstance(unit, Media) for unit in units)
 
 
-def review_prompt(units: list[str], persona: str, key: Key, cache_head: bool) -> list[Segment]:
-    head = REVIEW_HEAD.format(text=numbered(units, range(1, len(units) + 1)), questions=questions(key) + open_questions(key))
-    return [(head, cache_head), (REVIEW_PERSONA.format(persona=persona), False)]
+def numbered(k: int, unit: Unit, cached: bool = False) -> list[Segment]:
+    """Unit k after its number, a file after its number and name; cached marks where the unit ends."""
+    if isinstance(unit, str):
+        return [(f"[{k}] {unit}\n", cached)]
+    return [(f"[{k}]（{Path(unit.path).name}）\n", False), (unit, cached)]
+
+
+def reading(now: str, unit: Unit, ask: str, files: bool) -> list[Segment]:
+    """The unit just read, then what to report on it; a file goes after its name. Text alone is one segment."""
+    shown: list[Segment] = [(unit, False)] if isinstance(unit, str) else [(f"（{Path(unit.path).name}）\n", False), (unit, False)]
+    note = VISUAL_BINDINGS + VISUAL_FACTS + "\n" if files else ""
+    return models.merged([(now, False), *shown, (f"\n\n{note}{ask}", False)])
+
+
+def material(units: Sequence[Unit], task: str, cache_head: bool) -> list[Segment]:
+    """The whole material in order, then the task; the text in between is joined, so a material of text alone is one
+    segment, as the cache breakpoint at its end expects."""
+    pieces = [piece for k, unit in enumerate(units, 1) for piece in numbered(k, unit)]
+    return models.merged([(MATERIAL_HEAD, False), *pieces, (task, cache_head)])
+
+
+def whole_prompt(units: Sequence[Unit], persona: str, key: Key, cache_head: bool) -> list[Segment]:
+    task = WHOLE_TASK.format(visual=VISUAL_BINDINGS + VISUAL_FACTS if has_files(units) else "", questions=questions(key) + open_questions(key))
+    return [*material(units, task, cache_head), (WHOLE_PERSONA.format(persona=persona, judging=judging(key)), False)]
+
+
+def review_prompt(units: Sequence[Unit], persona: str, key: Key, cache_head: bool) -> list[Segment]:
+    task = REVIEW_TASK.format(visual=VISUAL_FACTS if has_files(units) else "", questions=questions(key) + open_questions(key))
+    return [*material(units, task, cache_head), (REVIEW_PERSONA.format(persona=persona), False)]
 
 
 def with_reader_prompt(persona: str, entry: Entry) -> str:
@@ -261,21 +286,23 @@ def with_reader_prompt(persona: str, entry: Entry) -> str:
     return f"{persona}\n{extra}" if extra else persona
 
 
-def incremental_prompt(units: list[str], persona: str, k: int) -> list[Segment]:
+def incremental_prompt(units: Sequence[Unit], persona: str, k: int) -> list[Segment]:
     # One segment per read unit, so step k+1 finds the entry step k wrote at unit k-1 (Claude looks back 20 blocks).
-    before = [(f"[{i}] {units[i - 1]}\n", i == k - 1) for i in range(1, k)] or [("（无）\n", False)]
-    return [(INC_HEAD.format(persona=persona, judging=JUDGING), True), *before, (INC_TAIL.format(k=k, unit=units[k - 1]), False)]
+    before = [piece for i in range(1, k) for piece in numbered(i, units[i - 1], i == k - 1)] or [("（无）\n", False)]
+    now = reading(INC_NOW.format(k=k), units[k - 1], INC_ASK, has_files(units[:k]))
+    return [(INC_HEAD.format(persona=persona, judging=JUDGING), True), *before, *now]
 
 
-def notes_prompt(units: list[str], persona: str, k: int, notes: list[str], looked: list[int], budget: int, cap: int, lookback: int) -> list[Segment]:
-    tail = NOTES_TAIL.format(notes="\n".join(f"- {x}" for x in notes) or "（还没有笔记）",
-                             recalled=f"你申请查阅的单元：\n{numbered(units, looked)}\n" if looked else "",
-                             offer=OFFER.format(budget=budget) if budget else NO_OFFER,
-                             k=k, n=len(units), unit=units[k - 1], cap=cap)
-    return [(NOTES_HEAD.format(persona=persona, cap=cap, lookback=lookback, judging=JUDGING), True), (tail, False)]
+def notes_prompt(units: Sequence[Unit], persona: str, k: int, notes: list[str], looked: list[int], budget: int, cap: int, lookback: int) -> list[Segment]:
+    shown = [units[i - 1] for i in looked]
+    recalled = [("你申请查阅的单元：\n", False), *(piece for i in looked for piece in numbered(i, units[i - 1]))] if looked else []
+    ask = NOTES_ASK.format(offer=OFFER.format(budget=budget) if budget else NO_OFFER, cap=cap)
+    tail = [("\n".join(f"- {x}" for x in notes) or "（还没有笔记）", False), ("\n", False), *recalled,
+            *reading(NOTES_NOW.format(k=k, n=len(units)), units[k - 1], ask, has_files([units[k - 1], *shown]))]
+    return [(NOTES_HEAD.format(persona=persona, cap=cap, lookback=lookback, judging=JUDGING), True), *models.merged(tail)]
 
 
-def notes_step(entry: Entry, units: list[str], persona: str, k: int, notes: list[str], lookback: int, cap: int) -> Step:
+def notes_step(entry: Entry, units: Sequence[Unit], persona: str, k: int, notes: list[str], lookback: int, cap: int) -> Step:
     """Read unit k from the notes; lookup stays offered while it can show units the reader has not had back."""
     looked: list[int] = []
     reasons: list[Any] = []
@@ -306,7 +333,8 @@ def run(a: argparse.Namespace) -> None:
     entry = endpoints.reader(endpoints.load(a.config), a.reader, a.model)
     if a.effort:
         entry["effort"] = None if a.effort == "default" else a.effort
-    units: list[str] = json.loads(Path(a.units).read_text())
+    stored: list[StoredUnit] = json.loads(Path(a.units).read_text())
+    units = [unit if isinstance(unit, str) else Media.of(unit["file"]) for unit in stored]
     persona = with_reader_prompt(Path(a.persona).read_text().strip(), entry)
     key: Key = json.loads(Path(a.key).read_text()) if a.key else {}
     mode: Mode = a.mode
@@ -428,10 +456,14 @@ def report(a: argparse.Namespace) -> None:
 
 
 def split(a: argparse.Namespace) -> None:
-    units = split_units(Path(a.text).read_text())
-    Path(a.out).write_text(json.dumps(units, ensure_ascii=False, indent=1))
-    for i, u in enumerate(units, 1):
-        print(f"[{i}] {u[:100]}")
+    # A file that is not text is one unit, read as it is.
+    path = Path(a.text)
+    mime = mimetypes.guess_type(path)[0]
+    units = [Media.of(path.resolve())] if mime and not mime.startswith("text/") else split_units(path.read_text(), path.parent)
+    stored: list[StoredUnit] = [unit if isinstance(unit, str) else {"file": unit.path} for unit in units]
+    Path(a.out).write_text(json.dumps(stored, ensure_ascii=False, indent=1))
+    for i, unit in enumerate(units, 1):
+        print(f"[{i}] {unit[:100] if isinstance(unit, str) else unit.path}")
 
 
 def main() -> None:

@@ -5,21 +5,19 @@
 # ///
 """Consult a model from the reader-testing config in a conversation kept on disk.
 
-usage: uv run consult.py ask   [options] <conversation> <message.md> [image ...]
+usage: uv run consult.py ask   [options] <conversation> <message.md> [attachment ...]
        uv run consult.py style [options] [--rules PATH] [--context PATH] <conversation> <text.md>
 options: --reader NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH
 
 History lives in conv_<conversation>.json in the current directory, each reply in reply_<conversation>_<n>.md
 with the sources the model cited listed at its end. With the gemini-interactions protocol the history is kept on
 Google's side (store: true, previous_interaction_id), so Google replays its own thought signatures; the other
-protocols get the whole history every turn, earlier replies as plain text. Images are sent from content-named
-copies in consult_images/, so a later turn shows the model what it saw even if the original file changes.
+protocols get the whole history every turn, earlier replies as plain text. Attachments are sent from content-named
+copies in consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
 """
 import argparse
-import base64
 import hashlib
 import json
-import mimetypes
 import shutil
 import sys
 import time
@@ -53,7 +51,7 @@ CONTEXT = "\n=== 写作背景 ===\n{}\n"
 class Message(TypedDict):
     role: Literal["system", "user", "assistant"]
     text: str
-    images: NotRequired[list[str]]
+    attachments: NotRequired[list[str]]
     model: NotRequired[str]
     interaction_id: NotRequired[str]
 
@@ -70,25 +68,9 @@ def snapshot(path: str | Path, store: Path) -> str:
     return str(target.resolve())
 
 
-def image_part(path: str, protocol: WireProtocol) -> Part:
-    mime = mimetypes.guess_type(path)[0] or "image/png"
-    data = base64.b64encode(Path(path).read_bytes()).decode()
-    match protocol:
-        case "gemini-interactions":
-            return {"type": "image", "mime_type": mime, "data": data}
-        case "anthropic":
-            return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
-        case "openai-responses":
-            return {"type": "input_image", "image_url": f"data:{mime};base64,{data}"}
-
-
 def content(message: Message, protocol: WireProtocol) -> list[Part]:
-    match protocol:
-        case "openai-responses":
-            text = {"type": "output_text" if message["role"] == "assistant" else "input_text", "text": message["text"]}
-        case _:
-            text = {"type": "text", "text": message["text"]}
-    return [text, *(image_part(p, protocol) for p in message.get("images", []))]
+    files = [models.part(models.Media.of(p), protocol) for p in message.get("attachments", [])]
+    return [models.part(message["text"], protocol, message["role"]), *files]
 
 
 def search_tools(protocol: WireProtocol) -> list[Part]:
@@ -208,7 +190,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="与配置文件里的一个模型对话：征询意见，或请它按写作规则审读文字。")
     commands = ap.add_subparsers(dest="command", required=True)
     ask = commands.add_parser("ask", parents=[common], help="发送一条消息：对话不存在时创建，存在时接着对话")
-    ask.add_argument("name"); ask.add_argument("message"); ask.add_argument("images", nargs="*")
+    ask.add_argument("name"); ask.add_argument("message"); ask.add_argument("attachments", nargs="*", help="随消息发送的文件，按扩展名判断类型")
     style = commands.add_parser("style", parents=[common], help="创建一个对话，请模型按写作规则审读一篇文字；之后用 ask 接着讨论")
     style.add_argument("--rules", default=str(RULES / "style.md"), help="写作规则文件，默认为技能自带的 rules/style.md")
     style.add_argument("--context", help="写作背景文件：作者、读者、用途，以及文中转述的原始材料")
@@ -224,7 +206,7 @@ def main() -> None:
             sys.exit(f"对话 {a.name} 已存在。文风审读要创建一个新对话；要接着讨论，用 ask。")
         message: Message = {"role": "user", "text": style_request(Path(a.rules).read_text(), Path(a.text).read_text(), a.context and Path(a.context).read_text())}
     else:
-        message = {"role": "user", "text": Path(a.message).read_text(), "images": [snapshot(i, here / "consult_images") for i in a.images]}
+        message = {"role": "user", "text": Path(a.message).read_text(), "attachments": [snapshot(f, here / "consult_attachments") for f in a.attachments]}
     if not conv and a.system != "none":
         conv.append({"role": "system", "text": Path(a.system).read_text()})
     conv.append(message)

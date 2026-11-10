@@ -3,7 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -18,6 +18,15 @@ UNITS = ["第一句。", "第二句。", "第三句。", "第四句。", "第五
 
 def entry(protocol: WireProtocol, **extra: Any) -> Entry:
     return cast(Entry, {"protocol": protocol, "base_url": "http://x/v1", "model": "m", "api_key": "k", **extra})
+
+
+def texts(segments: Iterable[Segment]) -> list[str]:
+    """The text of segments that hold no file."""
+    out: list[str] = []
+    for piece, _ in segments:
+        assert isinstance(piece, str)
+        out.append(piece)
+    return out
 
 
 def sse(*events: Event) -> Callable[..., Iterator[Event]]:
@@ -142,7 +151,7 @@ class AskJsonTest(unittest.TestCase):
         self.assertEqual(reply["bindings"][0]["means"], '<span class="slider round"></span>')
         prompt = calls[1][1]
         self.assertEqual(prompt[0], ("读这个单元", True))
-        self.assertIn("不是合法的 JSON", prompt[-1][0])
+        self.assertIn("不是合法的 JSON", texts(prompt[-1:])[0])
         self.assertFalse(prompt[-1][1])
         self.assertEqual(usage, [{"input_tokens": 10}, {"input_tokens": 10}])
 
@@ -225,7 +234,7 @@ class NotesStepTest(unittest.TestCase):
         queue = iter(replies)
 
         def ask_json(entry: Entry, segments: list[Segment]) -> tuple[reader_test.Parsed, list[models.Usage]]:
-            prompts.append(segments[-1][0])
+            prompts.extend(texts(segments[-1:]))
             return next(queue), [{}]
 
         with mock.patch.object(reader_test, "ask_json", ask_json):
@@ -254,11 +263,12 @@ class WholeLayoutTest(unittest.TestCase):
     def test_readers_of_one_round_share_the_text_prefix(self) -> None:
         p1 = reader_test.whole_prompt(UNITS, "甲", {}, False)
         p2 = reader_test.whole_prompt(UNITS, "乙", {}, True)
-        self.assertTrue(p1[0][0].startswith("下面是一篇文字的全文"))
+        self.assertEqual(len(p1), 2)
+        self.assertTrue(str(p1[0][0]).startswith("下面是一份材料"))
         self.assertEqual(p1[0][0], p2[0][0])
         self.assertFalse(p1[0][1])
         self.assertTrue(p2[0][1])
-        self.assertIn("甲", p1[1][0])
+        self.assertIn("甲", texts(p1)[1])
         self.assertFalse(p1[1][1])
 
 
@@ -269,7 +279,7 @@ class CacheLayoutTest(unittest.TestCase):
         # Step 5 repeats step 4's segments through unit 3, where step 4 put its breakpoint.
         self.assertEqual([t for t, _ in p5[:4]], [t for t, _ in p4[:4]])
         self.assertEqual([c for _, c in p4], [True, False, False, True, False])
-        self.assertNotIn("4", p4[0][0])
+        self.assertNotIn("4", texts(p4)[0])
 
     def test_first_step_caches_only_the_head(self) -> None:
         self.assertEqual([c for _, c in reader_test.incremental_prompt(UNITS, "读者", 1)], [True, False, False])
@@ -287,11 +297,14 @@ class CacheLayoutTest(unittest.TestCase):
 
     def test_responses_and_interactions_get_one_joined_text_and_stream(self) -> None:
         segments = reader_test.incremental_prompt(UNITS, "读者", 3)
+        text = "".join(str(piece) for piece, _ in segments)
         r = capture("openai-responses", segments)
-        self.assertEqual((r["input"], r["reasoning"], r["stream"]), (models.joined(segments), {"effort": "high"}, True))
+        self.assertEqual((r["input"], r["reasoning"], r["stream"]),
+                         ([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}], {"effort": "high"}, True))
         g = capture("gemini-interactions", segments)
         self.assertEqual((g["input"], g["generation_config"], g["stream"], g["store"], g["background"]),
-                         (models.joined(segments), {"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, True, True, True))
+                         ([{"type": "user_input", "content": [{"type": "text", "text": text}]}],
+                          {"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "high"}, True, True, True))
 
     def test_no_effort_leaves_the_thinking_level_to_the_model(self) -> None:
         segments: list[Segment] = [("读", False)]
@@ -305,13 +318,13 @@ OPEN_KEY: reader_test.Key = {"questions": QUESTIONS, "open_questions": [{"q": "�
 
 class OpenQuestionTest(unittest.TestCase):
     def test_whole_reader_answers_open_questions_after_the_structured_ones(self) -> None:
-        head, tail = reader_test.whole_prompt(UNITS, "甲", OPEN_KEY, False)
-        self.assertLess(head[0].index("槽的编号是什么？"), head[0].index("最后输出 opinions"))
-        self.assertIn("1. 读完以后你还想问作者什么？", head[0])
-        self.assertIn("单元编号", head[0])
-        self.assertIn(reader_test.JUDGING_OPEN, tail[0])
-        plain_head, plain_tail = reader_test.whole_prompt(UNITS, "甲", {"questions": QUESTIONS}, False)
-        self.assertNotIn("opinions", plain_head[0] + plain_tail[0])
+        head, tail = texts(reader_test.whole_prompt(UNITS, "甲", OPEN_KEY, False))
+        self.assertLess(head.index("槽的编号是什么？"), head.index("最后输出 opinions"))
+        self.assertIn("1. 读完以后你还想问作者什么？", head)
+        self.assertIn("单元编号", head)
+        self.assertIn(reader_test.JUDGING_OPEN, tail)
+        plain_head, plain_tail = texts(reader_test.whole_prompt(UNITS, "甲", {"questions": QUESTIONS}, False))
+        self.assertNotIn("opinions", plain_head + plain_tail)
 
     def test_notes_reader_answers_them_at_recall_from_what_it_remembers(self) -> None:
         prompt = reader_test.recall_prompt("甲", ["槽按下标排列"], OPEN_KEY)
@@ -322,13 +335,13 @@ class OpenQuestionTest(unittest.TestCase):
         self.assertNotIn("opinions", reader_test.recall_prompt("甲", ["槽按下标排列"], {}))
 
     def test_review_reader_answers_only_the_questions_with_the_persona_last(self) -> None:
-        head, tail = reader_test.review_prompt(UNITS, "甲", OPEN_KEY, False)
+        head, tail = texts(reader_test.review_prompt(UNITS, "甲", OPEN_KEY, False))
         for field in ("restatement", "bindings", "reread", "outside_knowledge"):
-            self.assertNotIn(field, head[0] + tail[0])
-        self.assertIn("槽的编号是什么？", head[0])
-        self.assertIn("最后输出 opinions", head[0])
-        self.assertTrue(tail[0].startswith("你的读者背景如下：\n甲"))
-        self.assertEqual(head[0], reader_test.review_prompt(UNITS, "乙", OPEN_KEY, False)[0][0])
+            self.assertNotIn(field, head + tail)
+        self.assertIn("槽的编号是什么？", head)
+        self.assertIn("最后输出 opinions", head)
+        self.assertTrue(tail.startswith("你的读者背景如下：\n甲"))
+        self.assertEqual(head, texts(reader_test.review_prompt(UNITS, "乙", OPEN_KEY, False))[0])
 
     def test_a_reader_prompt_from_the_config_follows_the_persona(self) -> None:
         self.assertEqual(reader_test.with_reader_prompt("甲", entry("openai-responses", prompt=" 用自己的口吻。\n")), "甲\n用自己的口吻。")
@@ -357,6 +370,58 @@ class UsageTest(unittest.TestCase):
         self.assertIn("prompt_tokens=200", line)
         self.assertIn("prompt_tokens_details.cached_tokens=40", line)
         self.assertNotIn("msg_1", line)
+
+
+class MediaTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.image = self.dir / "a.png"
+        self.image.write_bytes(b"png")
+
+    def test_an_image_line_naming_a_local_file_becomes_that_file_and_a_non_text_input_one_unit(self) -> None:
+        units = reader_test.split_units("第一句。\n\n![图](a.png)\n\n![远程](https://x.example/y.png)\n", self.dir)
+        self.assertEqual(units, ["第一句。", models.Media(str(self.image.resolve()), "image/png"), "![远程](https://x.example/y.png)"])
+        with contextlib.chdir(self.dir), mock.patch.object(sys, "argv", ["reader_test.py", "split", "a.png", "--out", "units.json"]):
+            reader_test.main()
+            self.assertEqual(json.loads(Path("units.json").read_text()), [{"file": str(self.image.resolve())}])
+
+    def test_whole_reading_sends_each_file_right_after_its_number(self) -> None:
+        image = models.Media.of(self.image)
+        head, file, rest, persona = reader_test.whole_prompt(["第一句。", image, "第三句。"], "甲", {}, True)
+        self.assertEqual(head, ("下面是一份材料，按顺序分成带编号的单元：\n[1] 第一句。\n[2]（a.png）\n", False))
+        self.assertEqual(file, (image, False))
+        self.assertTrue(str(rest[0]).startswith("[3] 第三句。\n") and rest[1])
+        self.assertIn("甲", str(persona[0]))
+        self.assertIn(reader_test.VISUAL_BINDINGS + reader_test.VISUAL_FACTS, str(rest[0]))
+        self.assertNotIn(reader_test.VISUAL_FACTS, texts(reader_test.whole_prompt(UNITS, "甲", {}, True))[0])
+
+    def test_reading_unit_by_unit_takes_a_file_as_one_unit(self) -> None:
+        image = models.Media.of(self.image)
+        units: list[reader_test.Unit] = ["第一句。", image, "第三句。"]
+        on_file = reader_test.incremental_prompt(units, "读者", 2)
+        self.assertEqual([piece for piece, _ in on_file[1:]][:3], ["[1] 第一句。\n", "刚读到（第 2 个单元）：\n（a.png）\n", image])
+        after = reader_test.incremental_prompt(units, "读者", 3)
+        # The file closes the read part, so its end is where step 3 puts its breakpoint.
+        self.assertEqual(after[1:4], [("[1] 第一句。\n", False), ("[2]（a.png）\n", False), (image, True)])
+        self.assertIn(reader_test.VISUAL_FACTS, str(after[-1][0]))
+        recalled = reader_test.notes_prompt(units, "读者", 3, ["笔记"], [2], 0, 5, 2)
+        self.assertIn(image, [piece for piece, _ in recalled])
+        self.assertEqual(len(texts(reader_test.notes_prompt(UNITS, "读者", 3, ["笔记"], [1], 0, 5, 2))), 2)
+
+    def test_each_protocol_sends_a_file_in_the_content_part_its_api_defines(self) -> None:
+        pdf, mp3, video = self.dir / "b.pdf", self.dir / "c.mp3", self.dir / "d.mp4"
+        for path in (pdf, mp3, video):
+            path.write_bytes(b"x")
+        image = models.Media.of(self.image)
+        self.assertEqual(models.part(image, "gemini-interactions"), {"type": "image", "mime_type": "image/png", "data": "cG5n"})
+        self.assertEqual(models.part(models.Media.of(pdf), "gemini-interactions")["type"], "document")
+        self.assertEqual(models.part(image, "anthropic")["source"], {"type": "base64", "media_type": "image/png", "data": "cG5n"})
+        self.assertEqual(models.part(models.Media.of(pdf), "anthropic")["type"], "document")
+        self.assertEqual(models.part(image, "openai-responses"), {"type": "input_image", "image_url": "data:image/png;base64,cG5n"})
+        self.assertEqual(models.part(models.Media.of(mp3), "openai-responses")["input_audio"]["format"], "mp3")
+        self.assertEqual(models.part(models.Media.of(pdf), "openai-responses")["filename"], "b.pdf")
+        with self.assertRaisesRegex(ValueError, "video/mp4"):
+            models.part(models.Media.of(video), "anthropic")
 
 
 class SplitTest(unittest.TestCase):
