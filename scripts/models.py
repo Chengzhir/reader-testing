@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from endpoints import Entry, WireProtocol, opener
 
@@ -24,12 +24,58 @@ class Retryable(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class Citation:
+    """A source the model cited; end is the character offset into Reply.text where the cited passage ends."""
+    end: int
+    url: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
 class Reply:
     text: str
     usage: Usage
     refusal: str | None = None
     interaction_id: str | None = None
     searches: int = 0
+    citations: tuple[Citation, ...] = ()
+
+
+class _Parts:
+    """Answer text that arrives as separately indexed parts; each citation is placed within its own part, by a
+    character or UTF-8 byte offset, or at the part's end when it has none."""
+
+    def __init__(self, utf8_offsets: bool = False, sep: str = "") -> None:
+        self.utf8_offsets = utf8_offsets
+        self.sep = sep
+        self.pieces: dict[object, list[str]] = {}
+        self.marks: dict[object, list[tuple[int | None, str, str]]] = {}
+
+    def add(self, key: object, piece: str) -> None:
+        self.pieces.setdefault(key, []).append(piece)
+
+    def cite(self, key: object, note: dict[str, Any], end: object = None) -> None:
+        if isinstance(url := note.get("url"), str):
+            self.pieces.setdefault(key, [])
+            self.marks.setdefault(key, []).append((end if isinstance(end, int) else None, url, str(note.get("title") or url)))
+
+    def _local(self, part: str, end: int | None) -> int:
+        if end is None:
+            return len(part)
+        if self.utf8_offsets:
+            return len(part.encode()[:end].decode(errors="ignore"))
+        return min(end, len(part))
+
+    def assemble(self) -> tuple[str, tuple[Citation, ...]]:
+        text = ""
+        citations: list[Citation] = []
+        for key, pieces in self.pieces.items():
+            part = "".join(pieces)
+            if text and part:
+                text += self.sep
+            citations += [Citation(len(text) + self._local(part, end), url, title) for end, url, title in self.marks.get(key, [])]
+            text += part
+        return text, tuple(citations)
 
 
 def _events(lines: Iterable[bytes]) -> Iterator[Event]:
@@ -49,13 +95,21 @@ def _failed(error: object) -> Retryable:
 
 
 def _read_responses(events: Iterable[Event]) -> Reply:
-    text: list[str] = []
+    # With web search the answer may come as several message items, a short one before the searches.
+    parts = _Parts(sep="\n\n")
+    searches = 0
     for ev in events:
+        part = (ev.get("output_index"), ev.get("content_index"))
         match ev:
             case {"type": "response.output_text.delta", "delta": str(piece)}:
-                text.append(piece)
+                parts.add(part, piece)
+            case {"type": "response.output_text.annotation.added", "annotation": {"type": "url_citation", **note}}:
+                parts.cite(part, note, note.get("end_index"))
+            case {"type": "response.output_item.added", "item": {"type": "web_search_call"}}:
+                searches += 1
             case {"type": "response.completed" | "response.incomplete", "response": response}:
-                return Reply("".join(text), response.get("usage") or {})
+                text, citations = parts.assemble()
+                return Reply(text, response.get("usage") or {}, searches=searches, citations=citations)
             case {"type": "response.failed", "response": response}:
                 raise _failed(response.get("error"))
             case {"type": "error"}:
@@ -66,7 +120,8 @@ def _read_responses(events: Iterable[Event]) -> Reply:
 
 
 def _read_interactions(events: Iterable[Event]) -> Reply:
-    text: list[str] = []
+    # Google gives a citation's end as a UTF-8 byte offset into the text of its step.
+    parts = _Parts(utf8_offsets=True)
     interaction_id: str | None = None
     searches = 0
     for ev in events:
@@ -76,11 +131,19 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
             case {"event_type": "step.start", "step": {"type": "google_search_call"}}:
                 searches += 1
             case {"event_type": "step.delta", "delta": {"type": "text", "text": str(piece)}}:
-                text.append(piece)
+                parts.add(ev.get("index"), piece)
+            case {"event_type": "step.delta", "delta": {"type": "text_annotation_delta", **fields}}:
+                if isinstance(piece := fields.get("text"), str):
+                    parts.add(ev.get("index"), piece)
+                notes: list[dict[str, Any]] = fields.get("annotations") or []
+                for note in notes:
+                    if note.get("type") == "url_citation":
+                        parts.cite(ev.get("index"), note, note.get("end_index"))
             case {"event_type": "interaction.completed", "interaction": {"status": "failed" | "cancelled" as status}}:
                 raise Retryable(f"interaction {status}")
             case {"event_type": "interaction.completed", "interaction": interaction}:
-                return Reply("".join(text), interaction.get("usage") or {}, interaction_id=interaction.get("id", interaction_id), searches=searches)
+                text, citations = parts.assemble()
+                return Reply(text, interaction.get("usage") or {}, interaction_id=interaction.get("id", interaction_id), searches=searches, citations=citations)
             case {"event_type": "error"} | {"error": _}:
                 raise _failed(ev.get("error", ev))
             case _:
@@ -89,14 +152,20 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
 
 
 def _read_anthropic(events: Iterable[Event]) -> Reply:
-    text: list[str] = []
+    # A cited passage is a text block of its own, so each citation goes at the end of its block.
+    parts = _Parts()
+    searches = 0
     usage: Usage = {}
     stop: str | None = None
     details: dict[str, Any] | None = None
     for ev in events:
         match ev:
             case {"type": "content_block_delta", "delta": {"type": "text_delta", "text": str(piece)}}:
-                text.append(piece)
+                parts.add(ev.get("index"), piece)
+            case {"type": "content_block_delta", "delta": {"type": "citations_delta", "citation": citation}}:
+                parts.cite(ev.get("index"), cast(dict[str, Any], citation))
+            case {"type": "content_block_start", "content_block": {"type": "server_tool_use", "name": "web_search"}}:
+                searches += 1
             case {"type": "message_start", "message": message}:
                 usage |= message.get("usage") or {}
             case {"type": "message_delta", "delta": delta}:
@@ -105,7 +174,8 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
                 details = delta.get("stop_details") or ev.get("stop_details") or details
             case {"type": "message_stop"}:
                 refusal = ((details or {}).get("category") or "unnamed") if stop == "refusal" else None
-                return Reply("".join(text), usage, refusal)
+                text, citations = parts.assemble()
+                return Reply(text, usage, refusal, searches=searches, citations=citations)
             case {"type": "error"}:
                 raise _failed(ev.get("error", ev))
             case _:

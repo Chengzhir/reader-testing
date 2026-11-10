@@ -3,6 +3,6 @@ reader-testing.json
 __pycache__/
 conv_*.json
 reply_*.md
-argon_images/
+consult_images/
 out/
 units.json

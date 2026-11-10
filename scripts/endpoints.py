@@ -74,8 +74,8 @@ def reader(readers: dict[str, dict[str, Any]], name: str) -> Entry:
     return cast(Entry, entry)
 
 
-def opener(entry: Entry) -> urllib.request.OpenerDirector:
+def opener(entry: Entry, *handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
     # An explicit "proxy" wins; "proxy": "" or no key means a direct connection, never the environment's.
     proxy = entry.get("proxy") or ""
-    handlers = {"http": proxy, "https": proxy} if proxy else {}
-    return urllib.request.build_opener(urllib.request.ProxyHandler(handlers))
+    proxies = {"http": proxy, "https": proxy} if proxy else {}
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), *handlers)

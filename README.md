@@ -1,6 +1,12 @@
 # reader-testing
 
-一个供 AI 编码助手（Claude Code、Qoder 等支持 Agent Skills 的客户端）使用的技能：由其他模型扮演不具备作者背景知识的指定读者，检验这些读者如何理解一段文字，并按预设答案判分。说明见 `SKILL.md`。
+这个技能供 AI 编码助手（Claude Code、Qoder 等支持 Agent Skills 的客户端）使用，包含三项功能：
+
+- 读者测试让其他模型扮演不具备作者背景知识的指定读者，检验这些读者如何理解一段文字，并按预设答案判分。
+- 文风审读请另一个模型按 `rules/style.md` 里的写作规则，逐处标出语体与句子组织的问题，并给出替换写法。
+- 征询意见把规则、文稿、分析或方案交给另一个模型评判，并在同一个对话里讨论分歧。联网搜索默认开启，脚本在回复末尾列出引用的来源。
+
+说明见 `SKILL.md`。`rules/style.md` 与 `rules/consult.md`（被征询的模型收到的系统指令）规定了一套具体的写作与讨论偏好，使用者可以按自己的要求修改这两份文件。
 
 ## 安装
 
@@ -24,7 +30,7 @@
 在 `scripts` 目录下运行回归测试：
 
 ```bash
-python -m unittest test_reader_test test_argon_chat
+python -m unittest test_reader_test test_consult
 ```
 
 修改脚本后，在技能目录下运行 `pyright` 或 `basedpyright` 执行类型检查，配置文件为 `pyproject.toml`。
