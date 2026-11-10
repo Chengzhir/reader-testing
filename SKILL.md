@@ -76,15 +76,15 @@ description: 读者测试、文风审读与征询意见：由其他模型扮演�
    - 不要为避免拒答而把复述、指称解析、前文回溯与外部知识这几个字段改写为对文本的批注（如“指出文中衔接跳跃、需要翻回前文的地方”）：读者以人设的身份报告自己的阅读与理解过程，正是这项测试的测量对象；改写为批注，测量对象就变成了文本的缺陷，也就回到了挑错式提问。
    - 每轮测试设 5 到 8 个读者，技术文字可减少至 3 个。各读者在专业背景、对议题的熟悉程度与立场上须相互区分，配比贴合真实受众。机制解释类文本至少须配置一个仅具备基础知识的读者。读者人设由执行测试的助手直接指定，不交由读者模型自行选择。
    - 读者至少来自两个模型族，且多数应由与当前主对话不同族的模型担任。检验一份将来由多个模型共用的规则或技能说明时，每个将加载该文档的模型族各设一个读者。
-   - 需要中文语感的读者人设，由中文写作能力经过检验的模型担任（目前建议使用Gemini 4 Argon）。
+   - 需要中文语感的读者人设，由中文写作能力经过检验的模型担任，目前建议用 Gemini 读者。
 
 4. 运行测试：
 
    ```bash
-   python scripts/reader_test.py run --units units.json --persona p1.txt --key key.json --mode notes --reader argon --out out/p1
+   python scripts/reader_test.py run --units units.json --persona p1.txt --key key.json --mode notes --reader gemini --out out/p1
    ```
 
-   `--mode` 取 `whole`、`incremental`、`notes` 或 `review`。`--reader` 取配置文件 `readers` 里的读者名；每个读者的协议、地址、模型、推理强度与密钥都写在配置文件里，配置文件的写法见“配置”一节。`--effort` 临时覆盖该读者的推理强度，取 `default` 时请求中不传思考参数。通读与仅作答读法下是否为 Anthropic 协议的读者添加 `--cache-head` 参数，见“多次调用之间的缓存”一节。
+   `--mode` 取 `whole`、`incremental`、`notes` 或 `review`。`--reader` 取配置文件 `readers` 里的读者名；每个读者的协议、地址、默认模型、推理强度与密钥都写在配置文件里，配置文件的写法见“配置”一节。`--model` 换用同一个读者接口上的另一个模型；结果文件按实际使用的模型命名，如 `notes-gemini-4-carbon.json`。`--effort` 临时覆盖该读者的推理强度，取 `default` 时请求中不传思考参数。通读与仅作答读法下是否为 Anthropic 协议的读者添加 `--cache-head` 参数，见“多次调用之间的缓存”一节。
 
 5. 汇总结果：
 
@@ -196,11 +196,11 @@ python scripts/consult.py ask [--reader 读者名] <对话名> <消息.md> [图�
 
 仅当多次调用存在公共前缀文本时，缓存才能节省费用。设计提示词时应将公共文本置于最前；为此调整内容顺序亦可，只要不干扰测试结果。若各次调用之间几乎没有公共内容，无需为拼凑可缓存前缀而刻意调整结构。
 
-`argon` 的隐式缓存，经实测有以下规律：
+Gemini 的隐式缓存，经实测（gemini-4-argon，Interactions API）有以下规律：
 
 - 仅在两种情况下命中：后一次请求是前一次完整请求加上新一轮对话，且两次请求间隔约 20 秒以上；或原样重发完全相同的请求。
 - 在同一轮对话中继续追加文本，或两次请求开头相同而结尾不同，均无法命中缓存。
-- 依据该实测结论，逐句读（`incremental`）的各个步骤无法命中 `argon` 缓存。
+- 依据该实测结论，逐句读（`incremental`）的各个步骤无法命中 Gemini 的缓存。
 - 若多次调用需共用同一段长文本，可将该段文本单独发送一次（作为第一轮）；后续每次调用均将该次请求与回复原样置于最前，再将本次变化的内容作为新一轮对话追加在后。
 
 Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓存需额外加价：1 小时 TTL 按基础输入单价的 2 倍当场计费，5 分钟 TTL 按 1.25 倍计费；后续读取缓存默认按基础输入单价的 0.1 倍计费，部分模型更低。若设置断点后无后续调用读取，额外支付的写入费用即被浪费。具体计费规则以 Anthropic 官方文档为准。
@@ -212,7 +212,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 ## 配置
 
-两个脚本从一个 JSON 配置文件读取读者模型，依次查找 `--config` 指定的路径、当前目录与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`readers` 下每个键是一个读者名，供 `--reader` 使用：
+两个脚本从一个 JSON 配置文件读取读者模型，依次查找 `--config` 指定的路径、当前目录与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`readers` 下每个键是一个读者名，供 `--reader` 使用。读者按模型族划分，示例配置有 `gemini`、`claude`、`gpt` 三个；条目里的 `model` 是这个读者默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 读者默认用 gemini-4-carbon，加 `--model gemini-4-argon` 改用 argon：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -220,11 +220,11 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 | `base_url` | 接口地址，脚本在其后接 `/interactions`、`/responses`、`/messages`，`gemini-generate` 时接 `/publishers/google/models/<模型>:streamGenerateContent`；官方地址见示例文件，Agent Platform 的地址含项目 ID（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），中转站填中转站给出的地址 |
 | `model` | 模型名 |
 | `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 GPT 读者设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
-| `chat_effort` | 可选，`consult.py` 使用的推理强度；未设置则用 `effort`。示例配置中 argon 的 `effort` 为 `medium`（读者测试用），`chat_effort` 为 `high`（征询意见与文风审读用） |
+| `chat_effort` | 可选，`consult.py` 使用的推理强度；未设置则用 `effort`。示例配置中 Gemini 读者的 `effort` 为 `medium`（读者测试用），`chat_effort` 为 `high`（征询意见与文风审读用） |
 | `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |
 | `credentials_file` | 仅两种 Google 协议：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
 | `cache_ttl` | 仅 Anthropic 协议：`5m` 或 `1h`，见“多次调用之间的缓存”一节 |
-| `prompt` | 可选，追加在每个人设末尾的附加指令，用于仅针对某个模型族的要求；不写入人设文件，以免影响其他模型族。示例配置为 GPT 读者设置了这一字段：GPT 回答开放题时常常只列出它认为文章未回答的问题，不给出自己的看法。经实测，加上这段指令后，GPT 的意见篇幅增加约一半，多出的是读者自己的判断与补充方案。argon 与 Claude 在同样的测试中本来就给出自己的看法，因此只为 GPT 设置 |
+| `prompt` | 可选，追加在每个人设末尾的附加指令，用于仅针对某个模型族的要求；不写入人设文件，以免影响其他模型族。示例配置为 GPT 读者设置了这一字段：GPT 回答开放题时常常只列出它认为文章未回答的问题，不给出自己的看法。经实测，加上这段指令后，GPT 的意见篇幅增加约一半，多出的是读者自己的判断与补充方案。Gemini（实测时为 gemini-4-argon）与 Claude 在同样的测试中本来就给出自己的看法，因此只为 GPT 设置 |
 | `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量 |
 
 所有请求都以流式发送：中转站的网关可能在约两分钟内没有收到数据时断开连接，而非流式请求要等模型生成完毕才返回第一个字节。
@@ -237,7 +237,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
   - Claude 读者的请求被 Anthropic 的安全分类器拒答时，脚本不重发，也不自行改动请求。被拒的步骤记为 `refusal` 并注明类别；凭笔记逐句读在被拒的单元处停止，因为之后的单元要凭缺了这一单元的笔记阅读。已完成的步骤照常保存，随后脚本以错误结束，打印拒答类别与三种可选的改动。Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒，并建议换用其他模型重试；是否改动、改动哪一处后重跑，由执行测试的助手决定。三种改动是：类别为 `reasoning_extraction` 时，在人设里如实写明待测文字的作者，因为人设没有写作者，或把作者写成“你此前的回答”这类指向读者本人的说法时，请求比如实写明作者时更容易被归入这一类（见“步骤”一节第 3 步）；加 `--effort default`，请求里不再带思考参数（`thinking` 与 `effort`），担任读者的模型不变；换用其他公司的模型担任这个读者，读者所属的模型族随之改变。经实测，以 `cyber` 或 `reasoning_extraction` 类被拒的请求，去掉思考参数后都通过了。
 
   脚本记录每次调用的 token 用量，并在汇总时打印合计值。
-- `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择模型，默认为 `argon`；不指定 `--effort` 时，推理强度依次取所选模型的 `chat_effort` 与 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选模型使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；所选模型使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
+- `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择读者，默认为 `gemini`；`--model` 换用这个读者接口上的另一个模型；不指定 `--effort` 时，推理强度依次取所选模型的 `chat_effort` 与 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选读者使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；上一轮由另一个模型回答时，脚本发送全部对话历史；所选读者使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
 - `scripts/endpoints.py`、`scripts/models.py`：读取配置文件、以 OAuth 凭据换取访问令牌，以及四种协议的流式调用。
 - `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，步骤见 README。

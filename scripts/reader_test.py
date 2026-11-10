@@ -299,7 +299,7 @@ def recall_prompt(persona: str, notes: list[str], key: Key) -> str:
 
 
 def run(a: argparse.Namespace) -> None:
-    entry = endpoints.reader(endpoints.load(a.config), a.reader)
+    entry = endpoints.reader(endpoints.load(a.config), a.reader, a.model)
     if a.effort:
         entry["effort"] = None if a.effort == "default" else a.effort
     units: list[str] = json.loads(Path(a.units).read_text())
@@ -333,8 +333,9 @@ def run(a: argparse.Namespace) -> None:
                 steps.append({"k": "recall", "reply": recall, "usage": usage})
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{mode}-{a.reader}.json"
-    path.write_text(json.dumps({"mode": mode, "reader": a.reader, "steps": steps}, ensure_ascii=False, indent=1))
+    # Named by model: one reader runs several models, and the report labels each result by its file.
+    path = out / f"{mode}-{re.sub(r'[^\w.-]+', '_', entry['model'])}.json"
+    path.write_text(json.dumps({"mode": mode, "reader": a.reader, "model": entry["model"], "steps": steps}, ensure_ascii=False, indent=1))
     print(f"saved {path} ({len(steps)} steps)")
     print(usage_line(steps))
     declined = [s for s in steps if "refusal" in s["reply"]]
@@ -438,6 +439,7 @@ def main() -> None:
     r.add_argument("--units", required=True); r.add_argument("--persona", required=True); r.add_argument("--key")
     r.add_argument("--mode", choices=["whole", "incremental", "notes", "review"], required=True)
     r.add_argument("--reader", required=True, help="配置文件 readers 里的读者名"); r.add_argument("--out", required=True)
+    r.add_argument("--model", help="换用这个读者接口上的另一个模型（如 gemini-4-argon）；不指定时用配置里的 model")
     r.add_argument("--config", help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json")
     r.add_argument("--effort", help="覆盖配置里该读者的推理强度；default 表示不传思考参数，由模型取默认值")
     r.add_argument("--notes-cap", type=int, default=5); r.add_argument("--lookback", type=int, default=2)

@@ -50,6 +50,6 @@ python -m unittest test_reader_test test_consult test_endpoints
 echo "这是一句测试。" > t.md
 python scripts/reader_test.py split t.md --out units.json
 echo "这句话是一位同事写给你的。你是一名普通读者。" > p.txt
-python scripts/reader_test.py run --units units.json --persona p.txt --mode whole --reader argon --out out
+python scripts/reader_test.py run --units units.json --persona p.txt --mode whole --reader gemini --out out
 ```
 

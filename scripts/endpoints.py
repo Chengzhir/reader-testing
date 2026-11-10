@@ -74,10 +74,11 @@ def load(explicit: str | None = None) -> dict[str, dict[str, Any]]:
     return readers
 
 
-def reader(readers: dict[str, dict[str, Any]], name: str) -> Entry:
+def reader(readers: dict[str, dict[str, Any]], name: str, model: str | None = None) -> Entry:
+    """The reader's entry; model, when given, replaces the entry's default model on the same endpoint."""
     if name not in readers:
         raise ConfigError(f"配置里没有名为 {name} 的读者，可用的有：{', '.join(readers)}。")
-    entry = dict(readers[name])
+    entry = dict(readers[name]) | ({"model": model} if model else {})
     if not entry.get("api_key") and entry.get("api_key_file"):
         entry["api_key"] = Path(entry["api_key_file"]).expanduser().read_text().strip()
     if not entry.get("api_key") and not entry.get("credentials_file"):

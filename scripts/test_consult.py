@@ -63,10 +63,16 @@ class BodyTest(unittest.TestCase):
         self.assertNotIn("previous_interaction_id", body)
 
     def test_later_turn_sends_only_the_new_message_and_the_system_instruction_again(self) -> None:
-        body = consult.interactions_body(GEMINI, [SYSTEM, Q1, {"role": "assistant", "text": "a1", "interaction_id": "v1_a"}, Q2], "high", False)
+        body = consult.interactions_body(GEMINI, [SYSTEM, Q1, {"role": "assistant", "text": "a1", "model": "m", "interaction_id": "v1_a"}, Q2], "high", False)
         self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q2"}]}])
         self.assertEqual((body["previous_interaction_id"], body["system_instruction"]), ("v1_a", "规则"))
         self.assertNotIn("tools", body)
+
+    def test_a_turn_answered_by_another_model_is_not_continued(self) -> None:
+        conv: list[Message] = [Q1, {"role": "assistant", "text": "a1", "model": "other", "interaction_id": "v1_a"}, Q2]
+        body = consult.interactions_body(GEMINI, conv, "high", False)
+        self.assertNotIn("previous_interaction_id", body)
+        self.assertEqual([step["type"] for step in body["input"]], ["user_input", "model_output", "user_input"])
 
     def test_a_conversation_without_a_stored_interaction_is_sent_whole(self) -> None:
         body = consult.interactions_body(GEMINI, [Q1, A1, Q2], "high", False)
@@ -178,7 +184,7 @@ def run(*argv: str, replies: list[models.Reply]) -> list[dict[str, Any]]:
 class MainTest(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        Path("reader-testing.json").write_text(json.dumps({"readers": {"argon": GEMINI | {"effort": "medium", "chat_effort": "high"}}}))
+        Path("reader-testing.json").write_text(json.dumps({"readers": {"gemini": GEMINI | {"effort": "medium", "chat_effort": "high"}}}))
         Path("m.md").write_text("问题")
         Path("s.md").write_text("系统指令")
 
@@ -189,6 +195,11 @@ class MainTest(unittest.TestCase):
         conv = json.loads(Path("conv_c.json").read_text())
         self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"thinking_level": "high"}, "系统指令"))
         self.assertEqual([m["role"] for m in conv], ["system", "user", "assistant"])
+
+    def test_a_model_chosen_for_one_turn_is_sent_and_recorded_with_the_answer(self) -> None:
+        sent = run("ask", "--model", "other", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v1")])
+        self.assertEqual(sent[0]["model"], "other")
+        self.assertEqual(json.loads(Path("conv_c.json").read_text())[-1]["model"], "other")
 
     def test_a_style_review_starts_a_new_conversation_only(self) -> None:
         Path("t.md").write_text("待审")

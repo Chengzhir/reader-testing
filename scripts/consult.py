@@ -3,7 +3,7 @@
 
 usage: python consult.py ask   [options] <conversation> <message.md> [image ...]
        python consult.py style [options] [--rules PATH] [--context PATH] <conversation> <text.md>
-options: --reader NAME --config PATH --effort LEVEL --no-search --system PATH
+options: --reader NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH
 
 History lives in conv_<conversation>.json in the current directory, each reply in reply_<conversation>_<n>.md
 with the sources the model cited listed at its end. With the gemini-interactions protocol the history is kept on
@@ -50,6 +50,7 @@ class Message(TypedDict):
     role: Literal["system", "user", "assistant"]
     text: str
     images: NotRequired[list[str]]
+    model: NotRequired[str]
     interaction_id: NotRequired[str]
 
 
@@ -110,9 +111,11 @@ def split(conv: list[Message]) -> tuple[str | None, list[Message]]:
 def interactions_body(entry: Entry, conv: list[Message], effort: str | None, search: bool) -> models.Body:
     protocol = entry["protocol"]
     system, turns = split(conv)
-    previous = next((m.get("interaction_id") for m in reversed(turns[:-1]) if m["role"] == "assistant"), None)
-    # A conversation begun without a stored interaction (an older conv file) is sent whole. Agent Platform reads an
-    # input array only as steps, where the Developer API also takes bare content.
+    last = next((m for m in reversed(turns[:-1]) if m["role"] == "assistant"), None)
+    # A stored interaction is continued only by the model that answered it. After a change of model, or without a
+    # stored interaction (an older conv file), the conversation is sent whole; Agent Platform reads an input array
+    # only as steps, where the Developer API also takes bare content.
+    previous = last.get("interaction_id") if last and last.get("model") == entry["model"] else None
     sent = turns[-1:] if previous else turns
     payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in sent]
     body: models.Body = {"model": entry["model"], "input": payload, "store": True, "stream": True}
@@ -203,7 +206,8 @@ def with_sources(text: str, citations: Iterable[models.Citation], targets: dict[
 
 def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--reader", default="argon", help="配置文件里的读者名，默认为 argon")
+    common.add_argument("--reader", default="gemini", help="配置文件里的读者名，默认为 gemini")
+    common.add_argument("--model", help="换用这个读者接口上的另一个模型（如 gemini-4-argon）；不指定时用配置里的 model")
     common.add_argument("--config", help="配置文件路径")
     common.add_argument("--effort", help="推理强度；不指定时取该读者的 chat_effort，未设置再取 effort；default 表示不传思考参数")
     common.add_argument("--no-search", dest="search", action="store_false", help="不提供联网搜索")
@@ -217,7 +221,7 @@ def main() -> None:
     style.add_argument("--context", help="写作背景文件：作者、读者、用途，以及文中转述的原始材料")
     style.add_argument("name"); style.add_argument("text")
     a = ap.parse_args()
-    entry = endpoints.reader(endpoints.load(a.config), a.reader)
+    entry = endpoints.reader(endpoints.load(a.config), a.reader, a.model)
     effort: str | None = None if a.effort == "default" else a.effort or entry.get("chat_effort") or entry.get("effort")
     here = Path.cwd()
     conv_path = here / f"conv_{a.name}.json"
@@ -236,11 +240,11 @@ def main() -> None:
     try:
         reply = models.stream(entry, body)
     except (models.Retryable, RuntimeError) as e:
-        sys.exit(f"{a.reader} 的请求失败：{e}")
+        sys.exit(f"{a.reader}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:
         sys.exit(f"{a.reader}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
                  "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。")
-    answer: Message = {"role": "assistant", "text": reply.text}
+    answer: Message = {"role": "assistant", "text": reply.text, "model": entry["model"]}
     if reply.interaction_id:
         answer["interaction_id"] = reply.interaction_id
     conv.append(answer)

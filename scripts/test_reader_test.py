@@ -153,7 +153,7 @@ class RefusalTest(unittest.TestCase):
                     reader_test.main()
                 except SystemExit as e:
                     message = str(e)
-            saved = json.loads(Path(f"out/{mode}-claude.json").read_text())
+            saved = json.loads(Path(f"out/{mode}-m.json").read_text())
         return seen, saved, message
 
     def test_a_refusal_stops_the_notes_reader_and_ends_the_run_with_the_options(self) -> None:
