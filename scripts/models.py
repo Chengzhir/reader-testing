@@ -1,104 +1,172 @@
-"""Calls to reader models over three wire protocols, streamed so that relay gateways do not cut long
-generations: a relay may close a request that has sent no bytes for a couple of minutes, and a model that
-thinks for longer sends none until it starts answering when the request is not streamed.
-
-call(entry, segments, effort) returns (text, usage, refusal). segments are (text, cached) pairs; cached marks
-the end of a prefix that later calls of the same run reread, which only the Anthropic protocol can act on.
-refusal is None, or the category Anthropic's classifier gave when it declined the request.
-"""
+"""Streamed calls to reader models over three wire protocols. Streaming keeps relay gateways from closing a
+request that sends no bytes for a couple of minutes, which a long-thinking model does when not streamed."""
+import http.client
 import json
+import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from typing import Any
 
-import endpoints
+from endpoints import Entry, WireProtocol, opener
+
+type Event = dict[str, Any]
+type Usage = dict[str, Any]
+type Body = dict[str, Any]
+type Segment = tuple[str, bool]
+type StreamReader = Callable[[Iterable[Event]], Reply]
+
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 
-def _post(entry, url, headers, body, timeout):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {**headers, "content-type": "application/json"})
-    return endpoints.opener(entry).open(req, timeout=timeout)
+class Retryable(Exception):
+    """The exchange failed in a way the same request can get past: the connection, a gateway, a cut stream."""
 
 
-def _events(response):
-    # Server-sent events: one JSON object per "data:" line; blank lines and "event:" lines are framing.
-    for raw in response:
+@dataclass(frozen=True, slots=True)
+class Reply:
+    text: str
+    usage: Usage
+    refusal: str | None = None
+    interaction_id: str | None = None
+    searches: int = 0
+
+
+def _events(lines: Iterable[bytes]) -> Iterator[Event]:
+    # Google writes some errors, the recitation block among them, as a bare JSON line outside the SSE framing.
+    for raw in lines:
         line = raw.strip()
         if line.startswith(b"data:"):
-            payload = line[5:].strip()
-            if payload and payload != b"[DONE]":
-                yield json.loads(payload)
+            line = line[5:].strip()
+        elif not line.startswith(b"{"):
+            continue
+        if line and line != b"[DONE]":
+            yield json.loads(line)
 
 
-def joined(segments):
+def _failed(error: object) -> Retryable:
+    return Retryable(json.dumps(error, ensure_ascii=False))
+
+
+def _read_responses(events: Iterable[Event]) -> Reply:
+    text: list[str] = []
+    for ev in events:
+        match ev:
+            case {"type": "response.output_text.delta", "delta": str(piece)}:
+                text.append(piece)
+            case {"type": "response.completed" | "response.incomplete", "response": response}:
+                return Reply("".join(text), response.get("usage") or {})
+            case {"type": "response.failed", "response": response}:
+                raise _failed(response.get("error"))
+            case {"type": "error"}:
+                raise _failed(ev)
+            case _:
+                pass
+    raise Retryable("stream ended before response.completed")
+
+
+def _read_interactions(events: Iterable[Event]) -> Reply:
+    text: list[str] = []
+    interaction_id: str | None = None
+    searches = 0
+    for ev in events:
+        match ev:
+            case {"event_type": "interaction.created", "interaction": {"id": str(created)}}:
+                interaction_id = created
+            case {"event_type": "step.start", "step": {"type": "google_search_call"}}:
+                searches += 1
+            case {"event_type": "step.delta", "delta": {"type": "text", "text": str(piece)}}:
+                text.append(piece)
+            case {"event_type": "interaction.completed", "interaction": {"status": "failed" | "cancelled" as status}}:
+                raise Retryable(f"interaction {status}")
+            case {"event_type": "interaction.completed", "interaction": interaction}:
+                return Reply("".join(text), interaction.get("usage") or {}, interaction_id=interaction.get("id", interaction_id), searches=searches)
+            case {"event_type": "error"} | {"error": _}:
+                raise _failed(ev.get("error", ev))
+            case _:
+                pass
+    raise Retryable("stream ended before interaction.completed")
+
+
+def _read_anthropic(events: Iterable[Event]) -> Reply:
+    text: list[str] = []
+    usage: Usage = {}
+    stop: str | None = None
+    details: dict[str, Any] | None = None
+    for ev in events:
+        match ev:
+            case {"type": "content_block_delta", "delta": {"type": "text_delta", "text": str(piece)}}:
+                text.append(piece)
+            case {"type": "message_start", "message": message}:
+                usage |= message.get("usage") or {}
+            case {"type": "message_delta", "delta": delta}:
+                usage |= ev.get("usage") or {}
+                stop = delta.get("stop_reason") or stop
+                details = delta.get("stop_details") or ev.get("stop_details") or details
+            case {"type": "message_stop"}:
+                refusal = ((details or {}).get("category") or "unnamed") if stop == "refusal" else None
+                return Reply("".join(text), usage, refusal)
+            case {"type": "error"}:
+                raise _failed(ev.get("error", ev))
+            case _:
+                pass
+    raise Retryable("stream ended before message_stop")
+
+
+def _wire(protocol: WireProtocol, key: str) -> tuple[str, dict[str, str], StreamReader]:
+    match protocol:
+        case "openai-responses":
+            return "/responses", {"authorization": f"Bearer {key}"}, _read_responses
+        case "gemini-interactions":
+            return "/interactions", {"x-goog-api-key": key}, _read_interactions
+        case "anthropic":
+            return "/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}, _read_anthropic
+
+
+def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: float) -> http.client.HTTPResponse:
+    request = urllib.request.Request(url, json.dumps(body).encode(), headers | {"content-type": "application/json"})
+    return opener(entry).open(request, timeout=timeout)
+
+
+def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
+    path, headers, read = _wire(entry["protocol"], entry["api_key"])
+    try:
+        with _post(entry, entry["base_url"].rstrip("/") + path, headers, body, timeout) as response:
+            return read(_events(response))
+    except urllib.error.HTTPError as e:
+        with e:
+            detail = f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:500]}"
+        raise (Retryable(detail) if e.code in RETRY_STATUSES else RuntimeError(detail)) from None
+    except (OSError, http.client.HTTPException) as e:
+        raise Retryable(str(e)) from None
+
+
+def joined(segments: Iterable[Segment]) -> str:
     return "".join(text for text, _ in segments)
 
 
-def _responses(entry, segments, effort, timeout):
-    url = entry["base_url"].rstrip("/") + "/responses"
-    body = {"model": entry["model"], "input": joined(segments), "reasoning": {"effort": effort}, "stream": True}
-    text, usage = [], {}
-    with _post(entry, url, {"authorization": f"Bearer {entry['api_key']}"}, body, timeout) as r:
-        for ev in _events(r):
-            kind = ev.get("type")
-            if kind == "response.output_text.delta":
-                text.append(ev.get("delta", ""))
-            elif kind in ("response.completed", "response.incomplete"):
-                usage = ev["response"].get("usage") or {}
-            elif kind in ("response.failed", "error"):
-                raise RuntimeError(json.dumps(ev.get("response", ev).get("error", ev), ensure_ascii=False))
-    return "".join(text), usage, False
+def one_turn_body(entry: Entry, segments: list[Segment], effort: str | None) -> Body:
+    """A body with segments as one user turn; cached marks the end of a prefix later calls reread (Anthropic only)."""
+    model = entry["model"]
+    match entry["protocol"]:
+        case "anthropic":
+            ttl = entry.get("cache_ttl")
+            marker = {"type": "ephemeral"} | ({"ttl": "1h"} if ttl == "1h" else {})
+            blocks = [{"type": "text", "text": text} | ({"cache_control": marker} if cached and ttl else {}) for text, cached in segments]
+            body: Body = {"model": model, "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": [{"role": "user", "content": blocks}]}
+            if effort:
+                body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
+        case "openai-responses":
+            body = {"model": model, "input": joined(segments), "stream": True}
+            if effort:
+                body["reasoning"] = {"effort": effort}
+        case "gemini-interactions":
+            body = {"model": model, "input": joined(segments), "store": False, "stream": True}
+            if effort:
+                body["generation_config"] = {"thinking_level": effort}
+    return body
 
 
-def _interactions(entry, segments, effort, timeout):
-    url = entry["base_url"].rstrip("/") + "/interactions"
-    body = {"model": entry["model"], "input": joined(segments), "generation_config": {"thinking_level": effort},
-            "store": False, "stream": True}
-    text, usage = [], {}
-    with _post(entry, url, {"x-goog-api-key": entry["api_key"]}, body, timeout) as r:
-        for ev in _events(r):
-            kind = ev.get("event_type")
-            if kind == "step.delta" and (ev.get("delta") or {}).get("type") == "text":
-                text.append(ev["delta"].get("text", ""))
-            elif kind == "interaction.completed":
-                usage = (ev.get("interaction") or {}).get("usage") or {}
-            elif kind == "error" or (ev.get("error") and not kind):
-                raise RuntimeError(json.dumps(ev.get("error", ev), ensure_ascii=False))
-    return "".join(text), usage, False
-
-
-def _anthropic(entry, segments, effort, timeout, configured=True):
-    cache = entry.get("cache_ttl")
-    marker = {"type": "ephemeral", **({"ttl": "1h"} if cache == "1h" else {})} if cache in ("5m", "1h") else None
-    blocks = [{"type": "text", "text": text, **({"cache_control": marker} if cached and marker else {})} for text, cached in segments]
-    url = entry["base_url"].rstrip("/") + "/messages"
-    body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True,
-            "messages": [{"role": "user", "content": blocks}]}
-    if configured:
-        body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-    text, usage, stop, details = [], {}, None, None
-    with _post(entry, url, {"x-api-key": entry["api_key"], "anthropic-version": "2023-06-01"}, body, timeout) as r:
-        for ev in _events(r):
-            kind = ev.get("type")
-            if kind == "content_block_delta" and ev["delta"].get("type") == "text_delta":
-                text.append(ev["delta"].get("text", ""))
-            elif kind == "message_start":
-                usage |= ev["message"].get("usage") or {}
-            elif kind == "message_delta":
-                usage |= ev.get("usage") or {}
-                delta = ev.get("delta") or {}
-                stop = delta.get("stop_reason") or stop
-                details = delta.get("stop_details") or ev.get("stop_details") or details
-            elif kind == "error":
-                raise RuntimeError(json.dumps(ev.get("error", ev), ensure_ascii=False))
-    refusal = ((details or {}).get("category") or "unnamed") if stop == "refusal" else None
-    return "".join(text), usage, refusal
-
-
-CALLS = {"openai-responses": _responses, "gemini-interactions": _interactions, "anthropic": _anthropic}
-
-
-def call(entry, segments, effort, timeout=1800):
-    return CALLS[entry["protocol"]](entry, segments, effort, timeout)
-
-
-def call_at_defaults(entry, segments, timeout=1800):
-    # Without the thinking and effort fields the model runs at its own defaults; it may still think.
-    return _anthropic(entry, segments, None, timeout, configured=False)
+def call(entry: Entry, segments: list[Segment], effort: str | None, timeout: float = 1800) -> Reply:
+    """effort None leaves the thinking settings out, so the model runs at its defaults."""
+    return stream(entry, one_turn_body(entry, segments, effort), timeout)
