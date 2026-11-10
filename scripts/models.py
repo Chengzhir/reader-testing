@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
-from endpoints import Entry, opener
+from endpoints import Entry, access_token, opener
 
 type Event = dict[str, Any]
 type Usage = dict[str, Any]
@@ -230,15 +230,22 @@ def _read_generate(events: Iterable[Event]) -> Reply:
     return Reply(text, usage, searches=searches, citations=citations)
 
 
+def _google_auth(entry: Entry) -> dict[str, str]:
+    if credentials_file := entry.get("credentials_file"):
+        return {"authorization": f"Bearer {access_token(entry, credentials_file)}"}
+    return {"x-goog-api-key": entry.get("api_key", "")}
+
+
 def _wire(entry: Entry) -> tuple[str, dict[str, str], StreamReader]:
-    base, key = entry["base_url"].rstrip("/"), entry["api_key"]
+    # reader() let an entry without a key through only with a credentials file, which load() allows only for Google.
+    base, key = entry["base_url"].rstrip("/"), entry.get("api_key", "")
     match entry["protocol"]:
         case "openai-responses":
             return f"{base}/responses", {"authorization": f"Bearer {key}"}, _read_responses
         case "gemini-interactions":
-            return f"{base}/interactions", {"x-goog-api-key": key}, _read_interactions
+            return f"{base}/interactions", _google_auth(entry), _read_interactions
         case "gemini-generate":
-            return f"{base}/publishers/google/models/{entry['model']}:streamGenerateContent?alt=sse", {"x-goog-api-key": key}, _read_generate
+            return f"{base}/publishers/google/models/{entry['model']}:streamGenerateContent?alt=sse", _google_auth(entry), _read_generate
         case "anthropic":
             return f"{base}/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}, _read_anthropic
 
@@ -249,8 +256,8 @@ def _post(entry: Entry, url: str, headers: dict[str, str], body: Body, timeout: 
 
 
 def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
-    url, headers, read = _wire(entry)
     try:
+        url, headers, read = _wire(entry)
         with _post(entry, url, headers, body, timeout) as response:
             return read(_events(response))
     except urllib.error.HTTPError as e:

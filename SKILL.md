@@ -216,12 +216,13 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 | 字段 | 含义 |
 | --- | --- |
-| `protocol` | `gemini-interactions`（Google Interactions API）、`gemini-generate`（Google Agent Platform 的 generateContent；Agent Platform 的 Interactions API 不接受 API 密钥，也不提供全部模型）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站） |
+| `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`gemini-generate`（Google Agent Platform 的 generateContent，接受 API 密钥）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站） |
 | `base_url` | 接口地址，脚本在其后接 `/interactions`、`/responses`、`/messages`，`gemini-generate` 时接 `/publishers/google/models/<模型>:streamGenerateContent`；官方地址见示例文件，Agent Platform 的地址含项目 ID（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），中转站填中转站给出的地址 |
 | `model` | 模型名 |
 | `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 GPT 读者设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
 | `chat_effort` | 可选，`consult.py` 使用的推理强度；未设置则用 `effort`。示例配置中 argon 的 `effort` 为 `medium`（读者测试用），`chat_effort` 为 `high`（征询意见与文风审读用） |
 | `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |
+| `credentials_file` | 仅两种 Google 协议：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
 | `cache_ttl` | 仅 Anthropic 协议：`5m` 或 `1h`，见“多次调用之间的缓存”一节 |
 | `prompt` | 可选，追加在每个人设末尾的附加指令，用于仅针对某个模型族的要求；不写入人设文件，以免影响其他模型族。示例配置为 GPT 读者设置了这一字段：GPT 回答开放题时常常只列出它认为文章未回答的问题，不给出自己的看法。经实测，加上这段指令后，GPT 的意见篇幅增加约一半，多出的是读者自己的判断与补充方案。argon 与 Claude 在同样的测试中本来就给出自己的看法，因此只为 GPT 设置 |
 | `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量 |
@@ -238,6 +239,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
   脚本记录每次调用的 token 用量，并在汇总时打印合计值。
 - `scripts/consult.py`：用于与配置文件里的一个模型多轮对话，包含两个子命令，用法见“文风审读”与“征询意见”两节。`ask` 子命令发送一条消息，对话不存在时创建对话，已存在时接着对话，用于征询意见及需要连续追问的读者测试；`style` 子命令创建一个对话，请模型按写作规则审读一篇文字。两个子命令共用以下参数：`--reader` 从配置文件的 `readers` 里选择模型，默认为 `argon`；不指定 `--effort` 时，推理强度依次取所选模型的 `chat_effort` 与 `effort`，`--effort` 取 `default` 时不传思考参数；`--no-search` 关闭联网搜索；`--system` 指定系统指令文件。所选模型使用 `gemini-interactions` 协议时，对话保存在 Google 一侧：脚本每轮只发送新消息与上一轮的 Interaction ID，由 Google 自行回放对话历史与思维签名；所选模型使用其他协议时，脚本每轮重发全部对话历史。对话记录 `conv_<对话名>.json` 与每轮的回复 `reply_<对话名>_<n>.md` 保存在当前工作目录。Google 在引用里给出的是短期有效的跳转链接，脚本在保存回复前把这类链接解析为目标网址。脚本发送图片时，按图片内容的哈希值命名，把图片复制到当前目录的 `consult_images/` 下，后续各轮都发送这份固定的副本。Claude 拒答时，脚本不把这一轮写入对话记录，报错退出，并提示可选的改动。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
-- `scripts/endpoints.py`、`scripts/models.py`：读取配置文件，以及三种协议的流式调用。
-- `scripts/test_reader_test.py`、`scripts/test_consult.py`：回归测试。在 `scripts` 目录下运行 `python -m unittest test_reader_test test_consult`。
+- `scripts/endpoints.py`、`scripts/models.py`：读取配置文件、以 OAuth 凭据换取访问令牌，以及四种协议的流式调用。
+- `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，步骤见 README。
+- `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`：回归测试。在 `scripts` 目录下运行 `python -m unittest test_reader_test test_consult test_endpoints`。
 - `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。

@@ -17,12 +17,20 @@
 复制 `reader-testing.example.json` 为 `reader-testing.json`，按自己可用的模型填写。每个读者写一个条目：
 
 - 使用官方接口时，`base_url` 用示例文件里的地址，`api_key` 填在对应平台（Google AI Studio、Claude Console 或 OpenAI Platform）申请的密钥。
-- 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`protocol` 填 `gemini-generate`，`base_url` 里的 `your-project-id` 换成自己的项目 ID，`api_key` 填 Agent Platform 的 API 密钥。Agent Platform 的 Interactions API 不接受 API 密钥，所以这里用 generateContent。
+- 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`base_url` 里的 `your-project-id` 换成自己的项目 ID。Agent Platform 的 Interactions API 只接受 OAuth：`protocol` 填 `gemini-interactions` 时，`credentials_file` 填存放 OAuth 凭据的文件路径，凭据按下一段的步骤生成。`protocol` 填 `gemini-generate` 时，脚本改用 generateContent，`api_key` 填 Agent Platform 的 API 密钥即可。
 - 使用中转站时，`protocol` 选中转站支持的协议（多数中转站支持 `openai-responses` 或 `anthropic`），`base_url` 填中转站给出的地址，`model` 填中转站上的模型名。
 - 所在网络无法访问某个接口时，在该读者的条目里填写 `proxy`。
 - 示例文件里 GPT 读者的 `prompt` 是只针对这个模型族的附加要求，原因见 `SKILL.md` 的“配置”一节；换用其他模型时按需修改或删除。
 
 密钥可以直接写在 `api_key`，也可以放在单独的文件里，用 `api_key_file` 指向它。`reader-testing.json` 已列入 `.gitignore`，不要公开或分发这个文件。
+
+生成 Agent Platform 的 OAuth 凭据：
+
+1. 在 Google Cloud 控制台的 Google Auth Platform 里，为同一个项目创建一个“桌面应用”类型的 OAuth 客户端，下载它的 JSON 文件。
+2. 应用的发布状态为“测试”时，在“目标对象”里把要用的 Google 账号加为测试用户。
+3. 在 `scripts` 目录下运行 `python google_oauth.py <读者名> <下载的 JSON 文件>`。脚本在浏览器里打开授权页面，授权完成后把凭据写进这个读者的 `credentials_file`。几个读者使用同一个凭据文件时，运行一次即可。
+
+发布状态为“测试”时，Google 发出的刷新令牌 7 天后失效，失效以后脚本提示重新运行 `google_oauth.py`。把应用发布为正式状态后重新授权，刷新令牌就没有这个期限。已经装有 gcloud 的，也可以把 `credentials_file` 指向 `gcloud auth application-default login` 写出的文件，两者格式相同。凭据文件里有客户端密钥与刷新令牌，与 API 密钥一样不要公开。
 
 至少配置两家公司的模型：技能要求读者至少来自两个模型族。
 
@@ -31,7 +39,7 @@
 在 `scripts` 目录下运行回归测试：
 
 ```bash
-python -m unittest test_reader_test test_consult
+python -m unittest test_reader_test test_consult test_endpoints
 ```
 
 修改脚本后，在技能目录下运行 `pyright` 或 `basedpyright` 执行类型检查，配置文件为 `pyproject.toml`。

@@ -57,14 +57,14 @@ class SnapshotTest(unittest.TestCase):
 class BodyTest(unittest.TestCase):
     def test_first_turn_sends_the_message_the_system_instruction_and_search(self) -> None:
         body = consult.interactions_body(GEMINI, [SYSTEM, Q1], "high", True)
-        self.assertEqual(body["input"], [{"type": "text", "text": "q1"}])
+        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q1"}]}])
         self.assertEqual((body["system_instruction"], body["tools"]), ("规则", [{"type": "google_search"}]))
         self.assertTrue(body["store"])
         self.assertNotIn("previous_interaction_id", body)
 
     def test_later_turn_sends_only_the_new_message_and_the_system_instruction_again(self) -> None:
         body = consult.interactions_body(GEMINI, [SYSTEM, Q1, {"role": "assistant", "text": "a1", "interaction_id": "v1_a"}, Q2], "high", False)
-        self.assertEqual(body["input"], [{"type": "text", "text": "q2"}])
+        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q2"}]}])
         self.assertEqual((body["previous_interaction_id"], body["system_instruction"]), ("v1_a", "规则"))
         self.assertNotIn("tools", body)
 
@@ -194,7 +194,7 @@ class MainTest(unittest.TestCase):
         Path("t.md").write_text("待审")
         Path("r.md").write_text("规则")
         sent = run("style", "--rules", "r.md", "--system", "none", "s", "t.md", replies=[models.Reply("意见", {})])
-        self.assertIn("待审", sent[0]["input"][0]["text"])
+        self.assertIn("待审", sent[0]["input"][0]["content"][0]["text"])
         self.assertNotIn("system_instruction", sent[0])
         with self.assertRaisesRegex(SystemExit, "已存在"):
             run("style", "s", "t.md", replies=[])

@@ -111,11 +111,10 @@ def interactions_body(entry: Entry, conv: list[Message], effort: str | None, sea
     protocol = entry["protocol"]
     system, turns = split(conv)
     previous = next((m.get("interaction_id") for m in reversed(turns[:-1]) if m["role"] == "assistant"), None)
-    if previous or len(turns) == 1:
-        payload = content(turns[-1], protocol)
-    else:
-        # A conversation begun without a stored interaction (an older conv file) is sent whole, as steps.
-        payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in turns]
+    # A conversation begun without a stored interaction (an older conv file) is sent whole. Agent Platform reads an
+    # input array only as steps, where the Developer API also takes bare content.
+    sent = turns[-1:] if previous else turns
+    payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in sent]
     body: models.Body = {"model": entry["model"], "input": payload, "store": True, "stream": True}
     # Google does not carry the system instruction over from the previous interaction.
     if system:
