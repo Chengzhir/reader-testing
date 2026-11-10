@@ -305,7 +305,7 @@ def stream(entry: Entry, body: Body, timeout: float = 1800) -> Reply:
     reply = _streamed(entry, body, timeout)
     # Google has marked a background interaction completed with no output and no usage at all.
     if not reply.text and not reply.refusal:
-        raise Retryable("回答已结束，但没有正文")
+        raise Retryable("回答已结束，但没有正文" + (f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""))
     return reply
 
 
