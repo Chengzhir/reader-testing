@@ -306,9 +306,13 @@ REPLAYS = 3
 def stream(entry: Entry, body: Body, timeout: float = 1800, on_start: Callable[[str], None] | None = None) -> Reply:
     """on_start receives the id of a background interaction as soon as Google has created it."""
     reply = _streamed(entry, body, timeout, on_start)
-    # Google has marked a background interaction completed with no output and no usage at all.
     if not reply.text and not reply.refusal:
-        raise Retryable("回答已结束，但没有正文" + (f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""))
+        where = f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""
+        # Gemini may call search although the request offers no tools; the interaction then completes on that call.
+        if reply.searches and "tools" not in body:
+            raise RuntimeError(f"回答停在一次联网搜索的调用上，而这次请求没有提供搜索{where}；开启搜索后重发")
+        # Google has also marked a background interaction completed with no output and no usage at all.
+        raise Retryable("回答已结束，但没有正文" + where)
     return reply
 
 

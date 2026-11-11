@@ -107,6 +107,13 @@ class CitationTest(unittest.TestCase):
         self.assertEqual((reply.text, reply.searches), ("先搜索。\n\n答案是三。", 1))
         self.assertEqual(reply.citations, (Citation(11, "https://b.example/", "b"),))
 
+    def test_an_answer_that_stops_on_a_search_the_request_did_not_offer_says_so(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "联网搜索"):
+            read("gemini-interactions",
+                 {"event_type": "step.start", "index": 0, "step": {"type": "thought"}},
+                 {"event_type": "step.start", "index": 1, "step": {"type": "google_search_call", "arguments": {}}},
+                 {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}})
+
     def test_anthropic_cites_the_whole_text_block(self) -> None:
         reply = read("anthropic",
                      {"type": "content_block_start", "index": 0, "content_block": {"type": "server_tool_use", "name": "web_search"}},
