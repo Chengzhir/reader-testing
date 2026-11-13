@@ -3,7 +3,7 @@ reader-testing.json
 __pycache__/
 conv_*.json
 reply_*.md
-consult_images/
+consult_attachments/
 out/
 units.json
 .venv/

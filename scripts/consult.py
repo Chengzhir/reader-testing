@@ -5,19 +5,17 @@
 # ///
 """Consult a model from the reader-testing config in a conversation kept on disk.
 
-usage: uv run consult.py ask   [options] <conversation> <message.md> [attachment ...]
-       uv run consult.py style [options] [--rules PATH] [--context PATH] <conversation> <text.md>
-options: --reader NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH
+usage: uv run consult.py ask [options] <conversation> <message.md> [attachment ...]
+options: --endpoint NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH ... --out DIR
 
-History lives in conv_<conversation>.json in the current directory, each reply in reply_<conversation>_<n>.md
-with the sources the model cited listed at its end. With the gemini-interactions protocol the history is kept on
-Google's side (store: true, previous_interaction_id), so Google replays its own thought signatures; the other
-protocols get the whole history every turn, earlier replies as plain text. Attachments are sent from content-named
-copies in consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
+The conversation lives in <out>/conv_<conversation>.json, each reply in <out>/reply_<conversation>_<n>.md with the
+sources the model cited listed at its end. The system instructions are fixed when the conversation is created; --system
+on a later turn adds an instruction from that turn on. A reader-testing run saves its reader's conversation the same
+way, so the reader can be asked further. Attachments are sent from copies named by their content in
+<out>/consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
 """
 import argparse
 import hashlib
-import json
 import shutil
 import sys
 import time
@@ -28,114 +26,33 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any
 
 import endpoints
 import models
-from endpoints import Entry, WireProtocol
+from endpoints import Entry
+from models import Conversation, Media, Segment
 
 RULES = Path(__file__).resolve().parent.parent / "rules"
 REDIRECT_TIMEOUT = 10
-STYLE_REQUEST = """请按下面的写作规则审读一篇文字的语体与句子组织。
-
-按问题在待审文字里出现的顺序逐处列出，每处写明四项：原句片段，照录；违反的规则，照录规则里相应的句子；具体问题，即读者可能读出的另一种所指或关系、缺少的成分，或者与原始材料不符的蕴含；替换写法，写出改好的整句。替换写法不改变原意，不增加原文没有的内容，也不引入没有公共定义的新词。只审语体与句子组织，不评价内容、观点与方案；没有问题的句子不提，也不写总体评价。
-
-=== 写作规则 ===
-{rules}
-{context}
-=== 待审文字 ===
-{text}"""
-CONTEXT = "\n=== 写作背景 ===\n{}\n"
 
 
-class Message(TypedDict):
-    role: Literal["system", "user", "assistant"]
-    text: str
-    attachments: NotRequired[list[str]]
-    model: NotRequired[str]
-    interaction_id: NotRequired[str]
-
-
-type Part = dict[str, Any]
-
-
-def snapshot(path: str | Path, store: Path) -> str:
-    data = Path(path).read_bytes()
-    target = store / (hashlib.sha256(data).hexdigest()[:16] + Path(path).suffix.lower())
+def snapshot(path: str | Path, store: Path) -> Media:
+    """A copy of the file under a folder named by its content; the copy keeps the file's name, which the model is shown."""
+    source = Path(path)
+    target = store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
     if not target.exists():
-        store.mkdir(exist_ok=True)
-        shutil.copyfile(path, target)
-    return str(target.resolve())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    return Media.of(target.resolve())
 
 
-def content(message: Message, protocol: WireProtocol) -> list[Part]:
-    files = [models.part(models.Media.of(p), protocol) for p in message.get("attachments", [])]
-    return [models.part(message["text"], protocol, message["role"]), *files]
-
-
-def search_tools(protocol: WireProtocol) -> list[Part]:
-    match protocol:
-        case "gemini-interactions":
-            return [{"type": "google_search"}]
-        case "openai-responses":
-            return [{"type": "web_search"}]
-        case "anthropic":
-            return [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}]
-
-
-def split(conv: list[Message]) -> tuple[str | None, list[Message]]:
-    """The system instruction, fixed when the conversation was created, and the turns."""
-    return next((m["text"] for m in conv if m["role"] == "system"), None), [m for m in conv if m["role"] != "system"]
-
-
-def interactions_body(entry: Entry, conv: list[Message], effort: str | None, search: bool) -> models.Body:
-    protocol = entry["protocol"]
-    system, turns = split(conv)
-    last = next((m for m in reversed(turns[:-1]) if m["role"] == "assistant"), None)
-    # A stored interaction is continued only by the model that answered it. After a change of model, or without a
-    # stored interaction (an older conv file), the conversation is sent whole; Agent Platform reads an input array
-    # only as steps, where the Developer API also takes bare content.
-    previous = last.get("interaction_id") if last and last.get("model") == entry["model"] else None
-    sent = turns[-1:] if previous else turns
-    payload = [{"type": "model_output" if m["role"] == "assistant" else "user_input", "content": content(m, protocol)} for m in sent]
-    # Background interactions must be stored; Google carries a long generation on past its per-request limits.
-    body: models.Body = {"model": entry["model"], "input": payload, "store": True, "background": True, "stream": True,
-                         "generation_config": models.interactions_config(entry, effort)}
-    # Google does not carry the system instruction over from the previous interaction.
-    if system:
-        body["system_instruction"] = system
-    if previous:
-        body["previous_interaction_id"] = previous
-    if search:
-        body["tools"] = search_tools(protocol)
-    return body
-
-
-def history_body(entry: Entry, conv: list[Message], effort: str | None, search: bool) -> models.Body:
-    protocol = entry["protocol"]
-    system, turns = split(conv)
-    match protocol:
-        case "anthropic":
-            messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
-            body: models.Body = {"model": entry["model"], "max_tokens": entry.get("max_tokens", 64000), "stream": True, "messages": messages}
-            if system:
-                body["system"] = system
-            if effort:
-                body |= {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-        case _:
-            messages = [{"role": m["role"], "content": content(m, protocol)} for m in turns]
-            body = {"model": entry["model"], "input": [{"type": "message", **m} for m in messages], "stream": True}
-            if system:
-                body["instructions"] = system
-            if effort:
-                body["reasoning"] = {"effort": effort}
-    if search:
-        body["tools"] = search_tools(protocol)
-    return body
-
-
-def style_request(rules: str, text: str, context: str | None) -> str:
-    return STYLE_REQUEST.format(rules=rules.strip(), text=text.strip(), context=CONTEXT.format(context.strip()) if context else "")
+def segments(text: str, attachments: Iterable[Media]) -> list[Segment]:
+    """The message, then each attachment after its name."""
+    out: list[Segment] = [(text, False)]
+    for media in attachments:
+        out += [(f"\n\n（附件：{Path(media.path).name}）\n", False), (media, False)]
+    return models.merged(out)
 
 
 class _Stay(urllib.request.HTTPRedirectHandler):
@@ -179,57 +96,60 @@ def with_sources(text: str, citations: Iterable[models.Citation], targets: dict[
     return f"{text}\n\n来源：\n{sources}\n"
 
 
+def instructions(paths: list[str] | None) -> str:
+    """The text of the system instruction files in order; none gives no instruction."""
+    if paths == ["none"]:
+        return ""
+    return "\n\n".join(Path(p).read_text().strip() for p in paths or [str(RULES / "consult.md")])
+
+
 def main() -> None:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--reader", default="gemini", help="配置文件里的读者名，默认为 gemini")
-    common.add_argument("--model", help="换用这个读者接口上的另一个模型（如 gemini-4-argon）；不指定时用配置里的 model")
-    common.add_argument("--config", help="配置文件路径")
-    common.add_argument("--effort", help="推理强度；不指定时取该读者配置里的 effort；default 表示不传思考参数")
-    common.add_argument("--no-search", dest="search", action="store_false", help="不提供联网搜索")
-    common.add_argument("--system", default=str(RULES / "consult.md"), help="系统指令文件，none 表示不设；只在创建对话时读取")
-    ap = argparse.ArgumentParser(description="与配置文件里的一个模型对话：征询意见，或请它按写作规则审读文字。")
+    ap = argparse.ArgumentParser(description="与配置文件里的一个模型对话：征询意见、请它按写作规则审读文字，或者接着问读者测试里的读者。")
     commands = ap.add_subparsers(dest="command", required=True)
-    ask = commands.add_parser("ask", parents=[common], help="发送一条消息：对话不存在时创建，存在时接着对话")
+    ask = commands.add_parser("ask", help="发送一条消息：对话不存在时创建，存在时接着对话")
+    ask.add_argument("--endpoint", help="配置文件 endpoints 里的接口名；新对话默认为 gemini，接着对话时默认沿用这个对话的接口")
+    ask.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-argon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型")
+    ask.add_argument("--config", help="配置文件路径")
+    ask.add_argument("--effort", help="推理强度；不指定时取这个接口配置里的 effort；default 表示不传思考参数")
+    ask.add_argument("--no-search", dest="search", action="store_false", help="这一轮不用联网搜索；配置里标为不支持搜索的接口本来就不用")
+    ask.add_argument("--system", action="append", help="系统指令文件，可以给多次，按顺序拼接；新对话不给时用 rules/consult.md，给 none 表示不设。"
+                     "接着对话时给出，就作为从这一轮起追加的指令")
+    ask.add_argument("--out", default=".", help="对话记录与回复所在的目录，默认为当前目录")
     ask.add_argument("name"); ask.add_argument("message"); ask.add_argument("attachments", nargs="*", help="随消息发送的文件，按扩展名判断类型")
-    style = commands.add_parser("style", parents=[common], help="创建一个对话，请模型按写作规则审读一篇文字；之后用 ask 接着讨论")
-    style.add_argument("--rules", default=str(RULES / "style.md"), help="写作规则文件，默认为技能自带的 rules/style.md")
-    style.add_argument("--context", help="写作背景文件：作者、读者、用途，以及文中转述的原始材料")
-    style.add_argument("name"); style.add_argument("text")
     a = ap.parse_args()
-    entry = endpoints.reader(endpoints.load(a.config), a.reader, a.model)
+    out = Path(a.out)
+    conv_path = out / f"conv_{a.name}.json"
+    conv = Conversation.load(conv_path) if conv_path.exists() else None
+    name = a.endpoint or (conv.endpoint if conv and conv.endpoint else "gemini")
+    same = conv is not None and name == conv.endpoint
+    entry = endpoints.endpoint(endpoints.load(a.config), name, a.model or (conv.model if conv and same else None))
     effort: str | None = None if a.effort == "default" else a.effort or entry.get("effort")
-    here = Path.cwd()
-    conv_path = here / f"conv_{a.name}.json"
-    conv: list[Message] = json.loads(conv_path.read_text()) if conv_path.exists() else []
-    if a.command == "style":
-        if conv:
-            sys.exit(f"对话 {a.name} 已存在。文风审读要创建一个新对话；要接着讨论，用 ask。")
-        message: Message = {"role": "user", "text": style_request(Path(a.rules).read_text(), Path(a.text).read_text(), a.context and Path(a.context).read_text())}
+    added = ""
+    if conv is None:
+        conv = Conversation(instructions(a.system), endpoint=name, model=entry["model"])
     else:
-        message = {"role": "user", "text": Path(a.message).read_text(), "attachments": [snapshot(f, here / "consult_attachments") for f in a.attachments]}
-    if not conv and a.system != "none":
-        conv.append({"role": "system", "text": Path(a.system).read_text()})
-    conv.append(message)
-    body = interactions_body(entry, conv, effort, a.search) if entry["protocol"] == "gemini-interactions" else history_body(entry, conv, effort, a.search)
+        added = instructions(a.system) if a.system else ""
+        conv.endpoint, conv.model = name, entry["model"]
+    files = [snapshot(f, out / "consult_attachments") for f in a.attachments]
+    conv.turns.append(models.user_turn(segments(Path(a.message).read_text(), files), system=added))
     started = time.time()
     try:
         # A long background generation can be looked up at Google by this id while the script waits.
-        reply = models.stream(entry, body, on_start=lambda created: print(f"[interaction {created}]", file=sys.stderr, flush=True))
+        reply = models.send(entry, conv, effort, search=a.search, on_start=lambda created: print(f"[interaction {created}]", file=sys.stderr, flush=True),
+                            on_retry=lambda n, e: print(f"[retry {n}: {e}]", file=sys.stderr, flush=True))
     except (models.Retryable, RuntimeError) as e:
-        sys.exit(f"{a.reader}（{entry['model']}）的请求失败：{e}")
+        sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:
-        sys.exit(f"{a.reader}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
+        sys.exit(f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
                  "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。")
-    answer: Message = {"role": "assistant", "text": reply.text, "model": entry["model"]}
-    if reply.interaction_id:
-        answer["interaction_id"] = reply.interaction_id
-    conv.append(answer)
-    conv_path.write_text(json.dumps(conv, ensure_ascii=False, indent=1))
-    out = here / f"reply_{a.name}_{sum(m['role'] == 'assistant' for m in conv)}.md"
-    out.write_text(with_sources(reply.text, reply.citations, resolve(entry, reply.citations)))
+    models.answered(conv, entry, reply)
+    out.mkdir(parents=True, exist_ok=True)
+    conv.save(conv_path)
+    reply_path = out / f"reply_{a.name}_{sum(t['role'] == 'assistant' for t in conv.turns)}.md"
+    reply_path.write_text(with_sources(reply.text, reply.citations, resolve(entry, reply.citations)))
     flat = {k: v for k, v in reply.usage.items() if isinstance(v, (int, float))}
-    print(f"[elapsed={time.time() - started:.0f}s saved={out.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n")
-    print(out.read_text())
+    print(f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n")
+    print(reply_path.read_text())
 
 
 if __name__ == "__main__":

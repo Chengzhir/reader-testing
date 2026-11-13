@@ -1,5 +1,5 @@
 {
-  "readers": {
+  "endpoints": {
     "gemini": {
       "protocol": "gemini-interactions",
       "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -21,7 +21,6 @@
       "base_url": "https://api.openai.com/v1",
       "model": "gpt-6-astra",
       "effort": "xhigh",
-      "prompt": "你就是上面这个人。回答没有标准答案的问题时，用你自己的口吻，说出你自己的看法和根据；拿不准的，说出你倾向的答案和理由。认为文中缺了某个环节时，按你自己的经验写出该怎样补，不只指出缺了什么。",
       "api_key_file": "~/.config/reader-testing/openai.key"
     }
   }

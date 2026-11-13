@@ -3,12 +3,12 @@
 # requires-python = ">=3.15"
 # dependencies = ["google-auth-oauthlib>=1.5"]
 # ///
-"""Authorize a Google reader for Agent Platform's Interactions API, which takes only OAuth.
+"""Authorize a Google endpoint for Agent Platform's Interactions API, which takes only OAuth.
 
-usage: uv run google_oauth.py [--config PATH] <reader> <client_secret.json>
+usage: uv run google_oauth.py [--config PATH] <endpoint> <client_secret.json>
 
 The client secret file is the one Google Cloud gives for an OAuth client of the Desktop app type. The script opens
-Google's consent page in the browser and writes the reader's credentials_file as authorized_user JSON, the format
+Google's consent page in the browser and writes the endpoint's credentials_file as authorized_user JSON, the format
 gcloud's application-default login writes.
 """
 # google-auth-oauthlib and requests-oauthlib ship no type information.
@@ -27,16 +27,16 @@ SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config")
-    parser.add_argument("reader")
+    parser.add_argument("endpoint")
     parser.add_argument("client_secret")
     args = parser.parse_args()
-    entry = endpoints.reader(endpoints.load(args.config), args.reader)
+    entry = endpoints.endpoint(endpoints.load(args.config), args.endpoint)
     if not (credentials_file := entry.get("credentials_file")):
-        raise SystemExit(f"readers.{args.reader} 没有 credentials_file，不知道把凭据写到哪里。")
+        raise SystemExit(f"endpoints.{args.endpoint} 没有 credentials_file，不知道把凭据写到哪里。")
     if "installed" not in json.loads(Path(args.client_secret).read_text()):
         raise SystemExit(f"{args.client_secret} 不是桌面应用类型的 OAuth 客户端。")
     flow = InstalledAppFlow.from_client_secrets_file(args.client_secret, SCOPES)
-    # The code is exchanged the way the reader's requests go: through its proxy, never the environment's.
+    # The code is exchanged the way the endpoint's requests go: through its proxy, never the environment's.
     flow.oauth2session.trust_env = False
     if proxy := entry.get("proxy"):
         flow.oauth2session.proxies = {"http": proxy, "https": proxy}

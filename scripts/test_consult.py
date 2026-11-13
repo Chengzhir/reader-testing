@@ -1,128 +1,48 @@
 import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from unittest import mock
 
 import consult
 import models
-from consult import Message
-from endpoints import Entry, WireProtocol
-from models import Citation, Event
+from endpoints import Entry
+from models import Citation, Conversation, Reply, Turn
 
-
-def entry(protocol: WireProtocol) -> Entry:
-    return cast(Entry, {"protocol": protocol, "base_url": "http://x", "model": "m", "api_key": "k"})
-
-
-GEMINI = entry("gemini-interactions")
-SYSTEM: Message = {"role": "system", "text": "规则"}
-Q1: Message = {"role": "user", "text": "q1"}
-A1: Message = {"role": "assistant", "text": "a1"}
-Q2: Message = {"role": "user", "text": "q2"}
-
-
-def read(protocol: WireProtocol, *events: Event) -> models.Reply:
-    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
-        yield from events
-    with mock.patch.object(models, "_sdk_events", fake):
-        return models.stream(entry(protocol), {})
+GEMINI = {"protocol": "gemini-interactions", "base_url": "https://generativelanguage.googleapis.com/v1beta", "model": "carbon", "api_key": "k", "effort": "medium"}
+CLAUDE = {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"}
 
 
 class SnapshotTest(unittest.TestCase):
-    def test_a_sent_image_keeps_its_bytes_after_the_original_is_rewritten(self) -> None:
-        # A poster re-rendered under the same name after it was sent must not change the earlier turn.
+    def test_a_sent_file_keeps_its_name_and_its_bytes_after_the_original_is_rewritten(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            src, store = Path(d) / "poster.png", Path(d) / "consult_images"
+            src, store = Path(d) / "poster.png", Path(d) / "consult_attachments"
             src.write_bytes(b"version 1")
             first = consult.snapshot(src, store)
             src.write_bytes(b"version 2")
             second = consult.snapshot(src, store)
-            self.assertEqual(Path(first).read_bytes(), b"version 1")
+            self.assertEqual((Path(first.path).read_bytes(), Path(first.path).name, first.mime), (b"version 1", "poster.png", "image/png"))
             self.assertNotEqual(first, second)
             self.assertEqual(consult.snapshot(src, store), second)
 
 
-class BodyTest(unittest.TestCase):
-    def test_first_turn_sends_the_message_the_system_instruction_and_search(self) -> None:
-        body = consult.interactions_body(GEMINI, [SYSTEM, Q1], "high", True)
-        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q1"}]}])
-        self.assertEqual((body["system_instruction"], body["tools"]), ("规则", [{"type": "google_search"}]))
-        self.assertTrue(body["store"] and body["background"])
-        self.assertNotIn("previous_interaction_id", body)
+class MessageTest(unittest.TestCase):
+    def test_each_attachment_follows_its_name(self) -> None:
+        image = models.Media("C:/a/poster.png", "image/png")
+        self.assertEqual(consult.segments("问", [image]), [("问\n\n（附件：poster.png）\n", False), (image, False)])
 
-    def test_later_turn_sends_only_the_new_message_and_the_system_instruction_again(self) -> None:
-        body = consult.interactions_body(GEMINI, [SYSTEM, Q1, {"role": "assistant", "text": "a1", "model": "m", "interaction_id": "v1_a"}, Q2], "high", False)
-        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q2"}]}])
-        self.assertEqual((body["previous_interaction_id"], body["system_instruction"]), ("v1_a", "规则"))
-        self.assertNotIn("tools", body)
-
-    def test_a_turn_answered_by_another_model_is_not_continued(self) -> None:
-        conv: list[Message] = [Q1, {"role": "assistant", "text": "a1", "model": "other", "interaction_id": "v1_a"}, Q2]
-        body = consult.interactions_body(GEMINI, conv, "high", False)
-        self.assertNotIn("previous_interaction_id", body)
-        self.assertEqual([step["type"] for step in body["input"]], ["user_input", "model_output", "user_input"])
-
-    def test_a_conversation_without_a_stored_interaction_is_sent_whole(self) -> None:
-        body = consult.interactions_body(GEMINI, [Q1, A1, Q2], "high", False)
-        self.assertEqual(body["input"], [{"type": "user_input", "content": [{"type": "text", "text": "q1"}]},
-                                         {"type": "model_output", "content": [{"type": "text", "text": "a1"}]},
-                                         {"type": "user_input", "content": [{"type": "text", "text": "q2"}]}])
-        self.assertNotIn("system_instruction", body)
-
-    def test_other_protocols_resend_the_history_with_the_system_instruction_in_their_own_field(self) -> None:
-        gpt = consult.history_body(entry("openai-responses"), [SYSTEM, Q1, A1, Q2], "high", True)
-        self.assertEqual([m["role"] for m in gpt["input"]], ["user", "assistant", "user"])
-        self.assertEqual((gpt["input"][1]["content"][0]["type"], gpt["instructions"], gpt["tools"]), ("output_text", "规则", [{"type": "web_search"}]))
-        claude = consult.history_body(entry("anthropic"), [SYSTEM, Q1], "high", True)
-        self.assertEqual((claude["system"], claude["tools"][0]["type"]), ("规则", "web_search_20250305"))
-
-    def test_no_effort_leaves_the_thinking_settings_to_the_model(self) -> None:
-        self.assertNotIn("thinking_level", consult.interactions_body(GEMINI, [Q1], None, False)["generation_config"])
-        claude = consult.history_body(entry("anthropic"), [Q1], None, False)
-        self.assertFalse({"thinking", "output_config", "system", "tools"} & claude.keys())
-
-
-class CitationTest(unittest.TestCase):
-    def test_google_gives_byte_offsets_within_each_step(self) -> None:
-        reply = read("gemini-interactions",
-                     {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "甲乙。丙丁。"}},
-                     {"event_type": "step.delta", "index": 0, "delta": {"type": "text_annotation_delta", "annotations": [
-                         {"type": "url_citation", "url": "https://a.example/", "title": "a", "end_index": 9}]}},
-                     {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}})
-        self.assertEqual((reply.text, reply.citations), ("甲乙。丙丁。", (Citation(3, "https://a.example/", "a"),)))
-
-    def test_openai_gives_character_offsets_within_each_message(self) -> None:
-        reply = read("openai-responses",
-                     {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "先搜索。"},
-                     {"type": "response.output_item.added", "output_index": 1, "item": {"type": "web_search_call"}},
-                     {"type": "response.output_text.delta", "output_index": 2, "content_index": 0, "delta": "答案是三。"},
-                     {"type": "response.output_text.annotation.added", "output_index": 2, "content_index": 0,
-                      "annotation": {"type": "url_citation", "url": "https://b.example/", "title": "b", "end_index": 5}},
-                     {"type": "response.completed", "response": {"usage": {}}})
-        self.assertEqual((reply.text, reply.searches), ("先搜索。\n\n答案是三。", 1))
-        self.assertEqual(reply.citations, (Citation(11, "https://b.example/", "b"),))
-
-    def test_an_answer_that_stops_on_a_search_the_request_did_not_offer_says_so(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "联网搜索"):
-            read("gemini-interactions",
-                 {"event_type": "step.start", "index": 0, "step": {"type": "thought"}},
-                 {"event_type": "step.start", "index": 1, "step": {"type": "google_search_call", "arguments": {}}},
-                 {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}})
-
-    def test_anthropic_cites_the_whole_text_block(self) -> None:
-        reply = read("anthropic",
-                     {"type": "content_block_start", "index": 0, "content_block": {"type": "server_tool_use", "name": "web_search"}},
-                     {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "据官网，"}},
-                     {"type": "content_block_delta", "index": 3, "delta": {"type": "citations_delta", "citation": {"url": "https://c.example/", "title": "c"}}},
-                     {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "版本是 3.15。"}},
-                     {"type": "message_stop"})
-        self.assertEqual((reply.text, reply.searches), ("据官网，版本是 3.15。", 1))
-        self.assertEqual(reply.citations, (Citation(13, "https://c.example/", "c"),))
+    def test_system_files_are_joined_in_order_and_none_sets_no_instruction(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            persona, rules = Path(d, "p.md"), Path(d, "r.md")
+            persona.write_text("你是编辑。\n")
+            rules.write_text("规则\n")
+            self.assertEqual(consult.instructions([str(persona), str(rules)]), "你是编辑。\n\n规则")
+        self.assertEqual(consult.instructions(["none"]), "")
+        self.assertEqual(consult.instructions(None), (consult.RULES / "consult.md").read_text().strip())
 
     def test_sources_are_numbered_once_per_page_and_marked_after_each_passage(self) -> None:
         citations = [Citation(3, "https://r/1", "a"), Citation(6, "https://r/2", "b"), Citation(6, "https://r/1", "a")]
@@ -131,63 +51,52 @@ class CitationTest(unittest.TestCase):
         self.assertEqual(consult.with_sources("无来源", [], {}), "无来源")
 
 
-class StyleTest(unittest.TestCase):
-    def test_the_request_carries_the_rules_the_context_and_the_text(self) -> None:
-        request = consult.style_request("规则正文\n", "待审正文\n", "读者是同事")
-        self.assertLess(request.index("规则正文"), request.index("读者是同事"))
-        self.assertLess(request.index("读者是同事"), request.index("待审正文"))
-        self.assertNotIn("写作背景", consult.style_request("规则", "正文", None))
-
-
-def run(*argv: str, replies: list[models.Reply]) -> list[dict[str, Any]]:
-    sent: list[dict[str, Any]] = []
-    queue = iter(replies)
-
-    def stream(entry: Entry, body: dict[str, Any], **options: Any) -> models.Reply:
-        sent.append(body)
-        return next(queue)
-
-    with mock.patch.object(models, "stream", stream), mock.patch.object(sys, "argv", ["consult.py", *argv]):
-        consult.main()
-    return sent
-
-
-class MainTest(unittest.TestCase):
+class AskTest(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        Path("reader-testing.json").write_text(json.dumps({"readers": {"gemini": GEMINI | {"effort": "medium"}}}))
+        Path("reader-testing.json").write_text(json.dumps({"endpoints": {"gemini": GEMINI, "claude": CLAUDE}}))
         Path("m.md").write_text("问题")
-        Path("s.md").write_text("系统指令")
+        Path("a.md").write_text("身份")
+        Path("b.md").write_text("规则")
+        self.sent: list[tuple[str, str, str | None, bool, list[Turn]]] = []
 
-    def test_the_readers_effort_applies_unless_given_and_a_declined_turn_is_not_saved(self) -> None:
-        sent = run("ask", "--system", "s.md", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v1")])
-        sent += run("ask", "--effort", "high", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v2")])
+    def ask(self, *argv: str, reply: Reply | None = None) -> None:
+        def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, **_: Any) -> Reply:
+            self.sent.append((entry["protocol"], entry["model"], effort, search, list(conv.turns)))
+            return reply or Reply("答", {}, interaction_id="i")
+        with mock.patch.object(models, "send", send), mock.patch.object(sys, "argv", ["consult.py", "ask", *argv]), contextlib.redirect_stdout(io.StringIO()):
+            consult.main()
+
+    def test_a_new_conversation_takes_its_instructions_in_order_and_the_endpoint_s_effort(self) -> None:
+        self.ask("--system", "a.md", "--system", "b.md", "--out", "o", "c", "m.md")
+        conv = Conversation.load(Path("o/conv_c.json"))
+        self.assertEqual((conv.system, conv.endpoint, conv.model), ("身份\n\n规则", "gemini", "carbon"))
+        self.assertEqual(self.sent[0][:4], ("gemini-interactions", "carbon", "medium", True))
+        self.assertEqual(Path("o/reply_c_1.md").read_text(), "答")
+
+    def test_a_later_turn_goes_on_with_the_conversation_s_endpoint_and_an_added_instruction_applies_from_it(self) -> None:
+        Conversation("你是读者。", [models.user_turn([("读", False)]), {"role": "assistant", "text": "好"}], "claude", "m").save(Path("conv_r.json"))
+        self.ask("--system", "b.md", "--effort", "high", "--no-search", "r", "m.md")
+        protocol, model, effort, search, turns = self.sent[0]
+        self.assertEqual((protocol, model, effort, search), ("anthropic", "m", "high", False))
+        self.assertEqual((turns[-1]["text"], turns[-1].get("system")), ("问题", "规则"))
+        self.assertEqual(Conversation.load(Path("conv_r.json")).system, "你是读者。")
+
+    def test_a_model_chosen_for_a_turn_is_recorded_and_a_refused_turn_is_not_saved(self) -> None:
+        self.ask("--model", "argon", "c", "m.md")
+        self.assertEqual(Conversation.load(Path("conv_c.json")).model, "argon")
         with self.assertRaisesRegex(SystemExit, "安全分类器"):
-            run("ask", "c", "m.md", replies=[models.Reply("", {}, refusal="reasoning_extraction")])
-        conv = json.loads(Path("conv_c.json").read_text())
-        self.assertEqual((sent[0]["generation_config"], sent[0]["system_instruction"]), ({"max_output_tokens": models.GEMINI_MAX_OUTPUT, "thinking_level": "medium"}, "系统指令"))
-        self.assertEqual(sent[1]["generation_config"]["thinking_level"], "high")
-        self.assertEqual([m["role"] for m in conv], ["system", "user", "assistant", "user", "assistant"])
+            self.ask("c", "m.md", reply=Reply("", {}, refusal="reasoning_extraction"))
+        self.assertEqual(len(Conversation.load(Path("conv_c.json")).turns), 2)
 
-    def test_a_model_chosen_for_one_turn_is_sent_and_recorded_with_the_answer(self) -> None:
-        sent = run("ask", "--model", "other", "c", "m.md", replies=[models.Reply("答", {}, interaction_id="v1")])
-        self.assertEqual(sent[0]["model"], "other")
-        self.assertEqual(json.loads(Path("conv_c.json").read_text())[-1]["model"], "other")
-
-    def test_a_style_review_starts_a_new_conversation_only(self) -> None:
-        Path("t.md").write_text("待审")
-        Path("r.md").write_text("规则")
-        sent = run("style", "--rules", "r.md", "--system", "none", "s", "t.md", replies=[models.Reply("意见", {})])
-        self.assertIn("待审", sent[0]["input"][0]["content"][0]["text"])
-        self.assertNotIn("system_instruction", sent[0])
-        with self.assertRaisesRegex(SystemExit, "已存在"):
-            run("style", "s", "t.md", replies=[])
-
-    def test_the_saved_reply_lists_its_sources(self) -> None:
-        reply = models.Reply("答。", {}, citations=(Citation(2, "https://a.example/", "a"),))
-        run("ask", "c", "m.md", replies=[reply])
+    def test_an_attachment_goes_from_its_copy_and_the_reply_lists_its_sources(self) -> None:
+        Path("t.md").write_text("待审正文")
+        self.ask("--system", "b.md", "c", "m.md", "t.md", reply=Reply("答。", {}, citations=(Citation(2, "https://a.example/", "a"),)))
+        segments = self.sent[0][4][-1].get("segments") or []
+        self.assertEqual(segments[0]["text"], "问题\n\n（附件：t.md）\n")
+        self.assertTrue(Path(segments[1]["file"]).is_relative_to(Path("consult_attachments").resolve()))
         self.assertEqual(Path("reply_c_1.md").read_text(), "答。[1]\n\n来源：\n1. a https://a.example/\n")
-        self.assertEqual(json.loads(Path("conv_c.json").read_text())[-1]["text"], "答。")
+        self.assertEqual(Conversation.load(Path("conv_c.json")).turns[-1]["text"], "答。")
 
 
 if __name__ == "__main__":
