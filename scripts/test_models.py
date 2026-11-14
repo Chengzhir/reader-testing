@@ -157,7 +157,7 @@ SIGNED = [{"type": "thinking", "thinking": "想", "signature": "SIG"}, {"type": 
 
 
 class ReplayTest(unittest.TestCase):
-    def test_claude_gets_its_endpoint_s_output_back_on_another_model_and_the_rest_as_text(self) -> None:
+    def test_claude_gets_its_endpoint_s_output_back_and_other_endpoints_thinking_as_unsigned_thinking_blocks(self) -> None:
         unsigned = [{"type": "thinking", "thinking": "旧想"}, {"type": "text", "text": "无签名"}]
         conv = Conversation("规则", [user("q1"), answer("anthropic", "答", model="m1", raw=SIGNED), user("q2"),
                                        answer("openai-responses", "外答", base_url="http://y/v1", thinking="外想"), user("q3"),
@@ -165,8 +165,8 @@ class ReplayTest(unittest.TestCase):
         body = models.body(entry("anthropic", model="m2"), conv, "high", search=False)
         messages = body["messages"]
         self.assertEqual(messages[1]["content"], SIGNED)
-        self.assertEqual(messages[3]["content"], [{"type": "text", "text": "<thinking>\n外想\n</thinking>\n\n外答"}])
-        self.assertEqual(messages[5]["content"], [{"type": "text", "text": "<thinking>\n旧想\n</thinking>\n\n无签名"}])
+        self.assertEqual(messages[3]["content"], [{"type": "thinking", "thinking": "外想"}, {"type": "text", "text": "外答"}])
+        self.assertEqual(messages[5]["content"], unsigned)
         # An instruction added later follows its user turn, so the prefix before it stays as it was.
         self.assertEqual((messages[-2]["role"], messages[-1]), ("user", {"role": "system", "content": "追加"}))
         self.assertEqual((body["system"], body["thinking"]), ("规则", {"type": "adaptive", "display": "summarized"}))
@@ -217,12 +217,18 @@ class AsTextTest(unittest.TestCase):
         with mock.patch.object(models, "stream", fake):
             return models.send(target, conv, None), bodies
 
-    def test_claude_sends_the_named_answer_and_every_later_one_as_text_until_nothing_more_is_named(self) -> None:
-        conv = Conversation("", [user("q1"), answer("anthropic", "a1", raw=SIGNED), user("q2"), answer("anthropic", "a2", raw=SIGNED), user("q3")])
-        reply, bodies = self.send(conv, entry("anthropic"), models._Unverified("bad", 3), models._Unverified("bad", 1), Reply("ok", {}))
-        self.assertEqual((reply.text, len(bodies)), ("ok", 3))
-        self.assertEqual((bodies[1]["messages"][1]["content"], bodies[1]["messages"][3]["content"][0]["type"]), (SIGNED, "text"))
-        self.assertEqual([t.get("as_text") for t in conv.turns if t["role"] == "assistant"], [True, True])
+    def test_claude_strips_signatures_into_unsigned_thinking_blocks_and_drops_them_if_rejected_again(self) -> None:
+        conv = Conversation("", [user("q1"), answer("anthropic", "a1", raw=SIGNED, thinking="想"), user("q2"),
+                                 answer("anthropic", "a2", raw=SIGNED, thinking="想"), user("q3")])
+        reply, bodies = self.send(conv, entry("anthropic"), models._Unverified("bad", 3), models._Unverified("bad", 1),
+                                  models._Unverified("bad", 1), Reply("ok", {}))
+        self.assertEqual((reply.text, len(bodies)), ("ok", 4))
+        self.assertEqual(bodies[1]["messages"][1]["content"], SIGNED)
+        self.assertEqual(bodies[1]["messages"][3]["content"], [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a2"}])
+        self.assertEqual(bodies[2]["messages"][1]["content"], [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a1"}])
+        self.assertEqual(bodies[3]["messages"][1]["content"], [{"type": "text", "text": "a1"}])
+        self.assertEqual(bodies[3]["messages"][3]["content"], [{"type": "text", "text": "a2"}])
+        self.assertEqual([(t.get("as_text"), t.get("drop_thinking")) for t in conv.turns if t["role"] == "assistant"], [(True, True), (True, True)])
         with self.assertRaises(RuntimeError):
             self.send(conv, entry("anthropic"), models._Unverified("bad", 1))
 

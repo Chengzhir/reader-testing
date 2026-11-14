@@ -5,10 +5,10 @@ readable thinking, the model's own output as the endpoint returned it: Claude's 
 signature), the Responses API's output items (encrypted reasoning, search calls, messages), or Gemini's interaction id.
 The endpoint that produced a turn gets that output back with later requests, whatever model, instruction or search
 setting they use, and decides itself what of it the model reads; Gemini goes on from the latest interaction of the
-endpoint. Turns from another endpoint, and Claude turns whose thinking came without a signature, go as their text,
-with the thinking before it: in a <thinking> tag for Claude and GPT, as an unsigned thought step for Gemini. A request
-the endpoint rejects because it cannot verify a signature is sent again with the turn it names, and every later turn
-of that endpoint, as text, and the conversation keeps them as text from then on.
+endpoint. Turns from another endpoint, and turns whose signature or encrypted content the endpoint rejected, go with
+their readable thinking before the answer: in an unsigned thinking block for Claude (or without the thinking block if
+the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, and as an unsigned thought step
+for Gemini.
 
 Every request is streamed: relay gateways close a request that sends no bytes for a couple of minutes, which a
 long-thinking model does when not streamed. Gemini runs as a background interaction, so Google carries a generation
@@ -104,7 +104,7 @@ class _Unverified(RuntimeError):
 
 # The 400s an endpoint gives when it cannot read what was handed back of an earlier turn, as Anthropic's thinking
 # troubleshooting page, OpenAI's Responses errors and Google's thought signature errors word them.
-CLAUDE_UNVERIFIED = re.compile(r"messages\.(\d+)\.content\.\d+: Invalid `signature` in `thinking` block")
+CLAUDE_UNVERIFIED = re.compile(r"messages\.(\d+)\.content\.\d+(?:\.thinking\.signature:|\b.*Invalid `(?:signature|data)` in `(?:thinking|redacted_thinking)` block)")
 CLAUDE_MODIFIED = "blocks in the latest assistant message cannot be modified"
 RESPONSES_ITEM = re.compile(r"\b(rs_[A-Za-z0-9_]+)")
 
@@ -152,8 +152,10 @@ class Turn(TypedDict):
     thinking: NotRequired[str]
     raw: NotRequired[list[dict[str, Any]]]
     interaction_id: NotRequired[str]
-    # The endpoint could not verify what it was handed back of this turn; the turn goes as text from then on.
+    # The endpoint could not verify what it was handed back of this turn; the turn goes without its signature or
+    # encrypted content from then on, or without its thinking block if the endpoint rejects unsigned thinking blocks.
     as_text: NotRequired[bool]
+    drop_thinking: NotRequired[bool]
     usage: NotRequired[list[Usage]]
 
 
@@ -591,14 +593,18 @@ def _same_endpoint(turn: Turn, entry: Entry) -> bool:
 
 
 def _as_text(turn: Turn) -> str:
-    """An answer for a model that cannot read its output: the thinking in a <thinking> tag, then the answer."""
+    """An answer for GPT when it cannot read the turn's raw output: the thinking in a <thinking> tag, then the answer."""
     thinking = turn.get("thinking", "")
     return f"<thinking>\n{thinking}\n</thinking>\n\n{turn['text']}" if thinking else turn["text"]
 
 
-def _signed(raw: list[dict[str, Any]]) -> bool:
-    """Whether every thinking block of Claude's output carries a signature; some relays drop them all."""
-    return all(block.get("signature") for block in raw if block.get("type") == "thinking")
+def _anthropic_unsigned(turn: Turn) -> list[Body]:
+    """An answer for Claude without a signature: an unsigned thinking block (unless dropped), then the text."""
+    thinking = "" if turn.get("drop_thinking") else turn.get("thinking", "")
+    blocks: list[Body] = [{"type": "thinking", "thinking": thinking}] if thinking else []
+    if turn["text"] or not blocks:
+        blocks.append({"type": "text", "text": turn["text"]})
+    return blocks
 
 
 def _instructions(conv: Conversation) -> str:
@@ -621,8 +627,8 @@ def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list
     for i, turn in enumerate(conv.turns):
         if turn["role"] == "assistant":
             raw = turn.get("raw") or []
-            replay = _same_endpoint(turn, entry) and raw and _signed(raw)
-            messages.append({"role": "assistant", "content": [dict(b) for b in raw] if replay else [{"type": "text", "text": _as_text(turn)}]})
+            replay = _same_endpoint(turn, entry) and bool(raw)
+            messages.append({"role": "assistant", "content": [dict(b) for b in raw] if replay else _anthropic_unsigned(turn)})
             continue
         blocks = [part(piece, "anthropic") | ({"cache_control": marker} if cached and marker else {}) for piece, cached in _segments(turn)]
         if marker and advance and i == last_user and blocks and "cache_control" not in blocks[-1]:
@@ -759,17 +765,43 @@ def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = Fa
     return reply
 
 
+def _has_claude_signature(turn: Turn, entry: Entry) -> bool:
+    return _same_endpoint(turn, entry) and any(
+        (b.get("type") == "thinking" and b.get("signature")) or b.get("type") == "redacted_thinking"
+        for b in (turn.get("raw") or [])
+    )
+
+
+def _has_claude_thinking(turn: Turn) -> bool:
+    return not turn.get("drop_thinking") and (
+        bool(turn.get("thinking")) or any(b.get("type") == "thinking" for b in (turn.get("raw") or []))
+    )
+
+
 def _send_as_text(conv: Conversation, entry: Entry, where: int | str | None) -> bool:
-    """Marks answers of the endpoint to go as text from now on, and returns whether it marked any. A Claude thinking
-    block is bound to the blocks before it, so the answer at the message index the error names goes with every later
-    answer; the error counts a mid-conversation system message as part of the message before it, so with one in the
-    conversation every answer goes. A Responses item is verified on its own, so only the answer holding it goes. where
-    None (Gemini, or a part the error does not locate) marks every answer of the endpoint."""
+    """Downgrades earlier answers after a 400 and returns whether any changed. For Claude, a thinking block is bound to
+    the blocks before it, so the answer at the message index the error names is downgraded with every later answer (or
+    every answer when a mid-conversation system message shifts message indices): first by stripping signatures into
+    unsigned thinking blocks, and if the endpoint rejects unsigned thinking blocks as well, by dropping the thinking
+    blocks. A Responses item is verified on its own, so only the answer holding it goes as text. where None on Gemini
+    rebuilds the whole conversation without previous_interaction_id."""
+    if entry["protocol"] == "anthropic":
+        in_scope = [
+            i for i, t in enumerate(conv.turns)
+            if t["role"] == "assistant" and (not isinstance(where, int) or any(u.get("system") for u in conv.turns) or i >= where)
+        ]
+        if signed := [i for i in in_scope if _has_claude_signature(conv.turns[i], entry)]:
+            for i in signed:
+                conv.turns[i]["as_text"] = True
+            return True
+        if thinking := [i for i in in_scope if _has_claude_thinking(conv.turns[i])]:
+            for i in thinking:
+                conv.turns[i]["as_text"] = True
+                conv.turns[i]["drop_thinking"] = True
+            return True
+        return False
     answers = [i for i, t in enumerate(conv.turns) if t["role"] == "assistant" and _same_endpoint(t, entry)]
     match where:
-        # Without system messages, Claude's message i is turn i.
-        case int() if not any(t.get("system") for t in conv.turns):
-            marked = [i for i in answers if i >= where]
         case str():
             marked = [i for i in answers if any(item.get("id") == where for item in conv.turns[i].get("raw") or [])]
         case _:
