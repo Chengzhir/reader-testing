@@ -40,12 +40,15 @@ from endpoints import Entry, WireProtocol
 
 @dataclass(frozen=True, slots=True)
 class Media:
-    """A file the model reads as it is, sent inline with the MIME type its extension gives."""
+    """A file the model reads as it is: as text when its bytes are UTF-8, whatever its extension, otherwise inline with
+    the MIME type its extension gives."""
     path: str
     mime: str
 
     @classmethod
     def of(cls, path: str | Path) -> Media:
+        if _utf8(Path(path).read_bytes()) is not None:
+            return cls(str(path), "text/plain")
         mime = mimetypes.guess_type(path)[0]
         if not mime:
             raise ValueError(f"无法从扩展名判断 {path} 的文件类型")
@@ -525,15 +528,16 @@ AUDIO_FORMATS = {"mpeg": "mp3", "x-wav": "wav"}
 
 def part(piece: Piece, protocol: WireProtocol, role: str = "user") -> Body:
     """A piece of a message as the protocol's content part: text, or a file inline in base64 by its MIME type. A file
-    whose bytes are UTF-8 text goes as text, which every model reads; Google's Interactions take no plain-text document."""
+    whose bytes are UTF-8 text goes as text, which every model reads, whatever MIME type its extension gives; Google's
+    Interactions take no plain-text document."""
     if isinstance(piece, str):
         if protocol == "openai-responses":
             return {"type": "output_text" if role == "assistant" else "input_text", "text": piece}
         return {"type": "text", "text": piece}
     raw = Path(piece.path).read_bytes()
-    kind, _, subtype = piece.mime.partition("/")
-    if kind not in ("image", "audio", "video") and piece.mime != "application/pdf" and (text := _utf8(raw)) is not None:
+    if (text := _utf8(raw)) is not None:
         return part(text, protocol, role)
+    kind, _, subtype = piece.mime.partition("/")
     data = base64.b64encode(raw).decode()
     match protocol:
         case "gemini-interactions":

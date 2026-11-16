@@ -203,7 +203,7 @@ class SplitTest(unittest.TestCase):
     def test_an_image_line_naming_a_local_file_becomes_that_file_and_a_non_text_input_one_unit(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             image = Path(d, "a.png")
-            image.write_bytes(b"png")
+            image.write_bytes(b"\x89PNG")
             units = reader_test.split_units("第一句。\n\n![图](a.png)\n\n![远程](https://x.example/y.png)\n", Path(d))
             self.assertEqual(units, ["第一句。", models.Media(str(image.resolve()), "image/png"), "![远程](https://x.example/y.png)"])
             with contextlib.chdir(d), mock.patch.object(sys, "argv", ["reader_test.py", "split", "a.png", "--out", "units.json"]), contextlib.redirect_stdout(io.StringIO()):

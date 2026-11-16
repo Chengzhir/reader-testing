@@ -277,6 +277,15 @@ class PartTest(unittest.TestCase):
         self.assertEqual(kinds, {"openai-responses": "input_image", "gemini-interactions": "image", "anthropic": "image"})
         self.assertEqual(texts, {"文字"})
 
+    def test_a_file_of_utf8_text_goes_as_text_whatever_its_extension(self) -> None:
+        # .diff gives no MIME type, and on Windows .ts gives a video type.
+        with tempfile.TemporaryDirectory() as d:
+            files = [Path(d, name) for name in ("c.diff", "s.ts")]
+            for file in files:
+                file.write_text("+ 改动", encoding="utf-8")
+            texts = {models.part(models.Media.of(file), protocol)["text"] for file in files for protocol in ENDINGS}
+        self.assertEqual(texts, {"+ 改动"})
+
 
 if __name__ == "__main__":
     unittest.main()

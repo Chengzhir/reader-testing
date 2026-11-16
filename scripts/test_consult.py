@@ -21,11 +21,11 @@ class SnapshotTest(unittest.TestCase):
     def test_a_sent_file_keeps_its_name_and_its_bytes_after_the_original_is_rewritten(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             src, store = Path(d) / "poster.png", Path(d) / "consult_attachments"
-            src.write_bytes(b"version 1")
+            src.write_bytes(b"\x89PNG version 1")
             first = consult.snapshot(src, store)
-            src.write_bytes(b"version 2")
+            src.write_bytes(b"\x89PNG version 2")
             second = consult.snapshot(src, store)
-            self.assertEqual((Path(first.path).read_bytes(), Path(first.path).name, first.mime), (b"version 1", "poster.png", "image/png"))
+            self.assertEqual((Path(first.path).read_bytes(), Path(first.path).name, first.mime), (b"\x89PNG version 1", "poster.png", "image/png"))
             self.assertNotEqual(first, second)
             self.assertEqual(consult.snapshot(src, store), second)
 
