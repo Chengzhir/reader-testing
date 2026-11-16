@@ -99,6 +99,12 @@ class StreamTest(unittest.TestCase):
             with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(kind, "Insufficient"):
                 models.stream(entry("anthropic"), {})
 
+    def test_a_token_request_whose_connection_failed_is_retryable(self) -> None:
+        def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
+            raise models.TransportError("EOF occurred in violation of protocol")
+        with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(models.Retryable, "TransportError: EOF"):
+            models.stream(entry("gemini-interactions"), {})
+
     def test_a_relay_that_hands_web_search_back_to_the_client_is_reported(self) -> None:
         with self.assertRaisesRegex(RuntimeError, '"search": false'):
             read("anthropic", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "name": "web_search", "id": "t"}},

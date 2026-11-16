@@ -30,7 +30,7 @@ import anthropic
 import httpx2
 import openai
 from google import genai
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.genai import types as genai_types
 from google.genai._interactions import GeminiNextGenAPIClientError
 from google.oauth2.credentials import Credentials
@@ -476,8 +476,9 @@ def _unverified(error: Exception) -> _Unverified | None:
     return _Unverified(detail, None) if "thought signature" in str(error).lower() else None
 
 
-# The Interactions client raises its own error classes, which google-genai exports only from _interactions.
-SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClientError, httpx2.HTTPError, OSError)
+# The Interactions client raises its own error classes, which google-genai exports only from _interactions. A token
+# request whose connection failed raises google-auth's TransportError; google-auth does not send it again.
+SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClientError, TransportError, httpx2.HTTPError, OSError)
 
 
 def stream(entry: Entry, body: Body, timeout: float = 1800, on_start: Callable[[str], None] | None = None) -> Reply:
