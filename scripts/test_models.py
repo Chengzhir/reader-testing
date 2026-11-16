@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
@@ -18,12 +19,63 @@ def entry(protocol: WireProtocol, base_url: str = BASE, model: str = "m", **extr
 
 def sse(*events: Event) -> Callable[..., Iterator[Event]]:
     """A stand-in for models._sdk_events that streams events."""
-    def fake(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
+    def fake(entry: Entry, body: dict[str, Any]) -> Iterator[Event]:
         yield from events
     return fake
 
 
+type Reading = list[Event | Exception] | Exception
+
+
+class Sent:
+    """An event as the SDKs yield it."""
+
+    def __init__(self, data: Event) -> None:
+        self.data = data
+
+    def to_dict(self) -> Event:
+        return self.data
+
+
+class Interactions:
+    """A stand-in for the Interactions client. Each call to create or get consumes the next scripted stream: either an
+    exception raised on opening, or a list of events, with any exception among them raised when reached."""
+
+    def __init__(self, *readings: Reading) -> None:
+        self.readings = list(readings)
+        self.creates = 0
+        self.gets: list[tuple[str, str | None]] = []
+
+    def create(self, **body: Any) -> Iterator[Sent]:
+        self.creates += 1
+        return self._open()
+
+    def get(self, interaction_id: str, *, stream: bool, last_event_id: str | None = None) -> Iterator[Sent]:
+        self.gets.append((interaction_id, last_event_id))
+        return self._open()
+
+    def _open(self) -> Iterator[Sent]:
+        reading = self.readings.pop(0)
+        if isinstance(reading, Exception):
+            raise reading
+        return self._stream(reading)
+
+    @staticmethod
+    def _stream(reading: list[Event | Exception]) -> Iterator[Sent]:
+        for item in reading:
+            if isinstance(item, Exception):
+                raise item
+            yield Sent(item)
+
+
+def google(interactions: Interactions) -> Any:
+    return mock.patch.object(models, "_sdk", return_value=SimpleNamespace(interactions=interactions))
+
+
 def read(protocol: WireProtocol, *events: Event) -> Reply:
+    if protocol == "gemini-interactions":
+        with google(Interactions(list(events))):
+            return models.stream(entry(protocol), {})
     with mock.patch.object(models, "_sdk_events", sse(*events)):
         return models.stream(entry(protocol), {})
 
@@ -68,41 +120,47 @@ class StreamTest(unittest.TestCase):
             with self.assertRaises(models.Truncated):
                 read(protocol, *events)
 
-    def test_a_cut_background_interaction_is_read_again_from_google_until_it_completes(self) -> None:
+    def test_a_background_interaction_is_read_on_from_the_last_event_received_after_each_cut_or_silence(self) -> None:
+        def text(piece: str, mark: str) -> Event:
+            return {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": piece}, "event_id": mark}
         created: Event = {"event_type": "interaction.created", "interaction": {"id": "ix"}}
-        text: Event = {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "答"}}
+        # Google omits event_id on some events, such as a step's start, and replays them on resuming.
+        search: Event = {"event_type": "step.start", "index": 2, "step": {"type": "google_search_call"}}
+        stop: Event = {"event_type": "step.stop", "index": 2}
+        end: Event = {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": {}}, "event_id": "e9"}
+        interactions = Interactions(
+            [created, text("甲", "e1"), search, models.GeminiNextGenAPIClientError("peer closed connection")],
+            [search, text("乙", "e2"), models.httpx2.ReadTimeout("timed out")],
+            [stop, models.GeminiNextGenAPIClientError("peer closed connection")],
+            [],
+            # If a resumed stream sends a different event instead of replaying one without an event_id, it is not skipped.
+            [text("丙", "e3"), end])
+        started: list[str] = []
+        with google(interactions) as sdk, mock.patch.object(models.time, "sleep") as sleep:
+            reply = models.stream(entry("gemini-interactions"), {}, on_start=started.append)
+        self.assertEqual((reply.text, reply.searches, started), ("甲乙丙", 1, ["ix"]))
+        self.assertEqual((interactions.creates, interactions.gets), (1, [("ix", "e1"), ("ix", "e2"), ("ix", "e2"), ("ix", "e2")]))
+        self.assertEqual([c.args for c in sleep.call_args_list], [(models.BACKOFF[0],)])
+        self.assertEqual(sdk.call_args.args[1], models.INTERACTION_IDLE)
 
-        def cut(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
-            started.append("ix")
-            yield created
-            raise models.GeminiNextGenAPIClientError("peer closed connection without sending complete message body")
-
-        replays: list[str] = []
-
-        def replay(entry: Entry, interaction_id: str, timeout: float) -> Iterator[Event]:
-            replays.append(interaction_id)
-            yield from (created, text)
-            if len(replays) > 1:
-                yield ENDINGS["gemini-interactions"]
-
-        with mock.patch.object(models, "_sdk_events", cut), mock.patch.object(models, "_replay", replay), mock.patch.object(models.time, "sleep"):
-            reply = models.stream(entry("gemini-interactions"), {})
-            with mock.patch.object(models, "REPLAYS", 1), self.assertRaisesRegex(models.Retryable, "Interaction ix"):
-                replays.clear()
-                models.stream(entry("gemini-interactions"), {})
-        self.assertEqual(reply.text, "答")
+    def test_connections_that_bring_no_new_event_stop_the_reading_without_creating_the_interaction_again(self) -> None:
+        refused = models.GeminiNextGenAPIClientError("connection refused")
+        interactions = Interactions([{"event_type": "interaction.created", "interaction": {"id": "ix"}}, refused],
+                                    *[refused] * (len(models.BACKOFF) + 1))
+        with google(interactions), mock.patch.object(models.time, "sleep") as sleep, self.assertRaisesRegex(RuntimeError, "Interaction ix"):
+            models.send(entry("gemini-interactions"), Conversation("", [user("q")]), None)
+        self.assertEqual((interactions.creates, len(interactions.gets)), (1, len(models.BACKOFF) + 1))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], list(models.BACKOFF))
 
     def test_an_sdk_error_with_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(self) -> None:
         for code, kind in [(502, models.Retryable), (403, RuntimeError)]:
-            def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None, code: int = code) -> Iterator[Event]:
+            def failing(entry: Entry, body: dict[str, Any], code: int = code) -> Iterator[Event]:
                 raise StatusError(code)
             with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(kind, "Insufficient"):
                 models.stream(entry("anthropic"), {})
 
     def test_a_token_request_whose_connection_failed_is_retryable(self) -> None:
-        def failing(entry: Entry, body: dict[str, Any], timeout: float, started: list[str], on_start: Any = None) -> Iterator[Event]:
-            raise models.TransportError("EOF occurred in violation of protocol")
-        with mock.patch.object(models, "_sdk_events", failing), self.assertRaisesRegex(models.Retryable, "TransportError: EOF"):
+        with google(Interactions(models.TransportError("EOF occurred in violation of protocol"))), self.assertRaisesRegex(models.Retryable, "TransportError: EOF"):
             models.stream(entry("gemini-interactions"), {})
 
     def test_a_relay_that_hands_web_search_back_to_the_client_is_reported(self) -> None:
@@ -213,7 +271,7 @@ class AsTextTest(unittest.TestCase):
         bodies: list[dict[str, Any]] = []
         queue = iter(outcomes)
 
-        def fake(entry: Entry, body: dict[str, Any], timeout: float = 1800, on_start: Any = None) -> Reply:
+        def fake(entry: Entry, body: dict[str, Any], on_start: Any = None) -> Reply:
             bodies.append(body)
             outcome = next(queue)
             if isinstance(outcome, Exception):

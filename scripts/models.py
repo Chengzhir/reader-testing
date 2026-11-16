@@ -10,9 +10,10 @@ their readable thinking before the answer: in an unsigned thinking block for Cla
 the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, and as an unsigned thought step
 for Gemini.
 
-Every request is streamed: relay gateways close a request that sends no bytes for a couple of minutes, which a
-long-thinking model does when not streamed. Gemini runs as a background interaction, so Google carries a generation
-past its per-request limits and a stream cut on the way is read again from Google.
+Every request is streamed: relay gateways close connections that receive no bytes for a couple of minutes, as happens
+during a non-streamed request to a long-thinking model. Gemini runs as a background interaction, so Google continues a
+generation past its per-request limits, and a connection that is cut or falls silent is replaced by a new one that
+resumes reading after the last event received.
 """
 import base64
 import functools
@@ -69,10 +70,17 @@ GEMINI_MAX_OUTPUT = 1_048_576
 ANTHROPIC_MAX_OUTPUT = 64_000
 # A Google base URL: the host and API version, and for Agent Platform the project and location.
 GOOGLE_BASE = re.compile(r"(?P<host>https?://[^/]+)/(?P<version>v[^/]+)(?:/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+))?/?")
-# Seconds to wait before each resend of a request that failed in a way a later attempt can get past.
+# Seconds to wait before each retry: either resending a failed request, or reconnecting to a background interaction
+# after a connection yielded no new event.
 BACKOFF = (10, 20, 40, 80, 160)
-# How many times a background interaction whose stream was cut is read again before the cut is reported.
-REPLAYS = 3
+# Seconds a connection may go without receiving a byte before it is treated as lost. Gemini may think for minutes
+# between events, but Google still sends a byte every few seconds during the pauses: in a 1219 s generation measured on
+# 2026-11-17, events were up to 290 s apart and this timeout never fired; another reading saw at most 40 s between
+# bytes. A lost connection to a background interaction costs only a reconnect from the last event received, so its
+# timeout can stay short; losing a Claude or GPT stream discards the generation in progress, so its timeout must outlast
+# any pause in a working stream.
+INTERACTION_IDLE = 120
+STREAM_IDLE = 1800
 # A search turn the server paused is continued at most this many times.
 PAUSES = 5
 
@@ -82,7 +90,8 @@ class Retryable(Exception):
 
 
 class _Ended(Retryable):
-    """A background interaction that Google ended without an answer; reading it again gives the same end."""
+    """Raised when Google ends a background interaction without an answer; reconnecting to the same interaction would
+    return the same terminal state, so the request is sent again."""
 
 
 class Truncated(RuntimeError):
@@ -383,10 +392,6 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
     raise Retryable("stream ended before message_stop")
 
 
-type StreamReader = Callable[[Iterable[Event]], Reply]
-READERS: dict[str, StreamReader] = {"openai-responses": _read_responses, "gemini-interactions": _read_interactions, "anthropic": _read_anthropic}
-
-
 def _http(proxy: str, timeout: float) -> httpx2.Client:
     # The entry's own proxy setting decides; the environment's proxy variables are not read.
     return httpx2.Client(proxy=proxy or None, trust_env=False, timeout=timeout)
@@ -426,29 +431,59 @@ def _create(method: Callable[..., Any], body: Body) -> Any:
     return method(**known, **({"extra_body": extra} if extra else {}))
 
 
-def _sdk_events(entry: Entry, body: Body, timeout: float, started: list[str], on_start: Callable[[str], None] | None = None) -> Iterator[Event]:
-    """The provider's stream as event dicts; started receives the id of a background interaction once it exists."""
-    client = _sdk(entry, timeout)
-    match entry["protocol"]:
-        case "anthropic":
-            events = _create(client.messages.create, body)
-        case "openai-responses":
-            events = _create(client.responses.create, body)
-        case _:
-            events = client.interactions.create(**body)
-    for event in events:
-        data: Event = event.to_dict()
-        interaction: dict[str, Any] = data.get("interaction") or {}
-        if data.get("event_type") == "interaction.created" and isinstance(created := interaction.get("id"), str):
-            started.append(created)
-            if on_start:
-                on_start(created)
-        yield data
-
-
-def _replay(entry: Entry, interaction_id: str, timeout: float) -> Iterator[Event]:
-    for event in _sdk(entry, timeout).interactions.get(interaction_id, stream=True):
+def _sdk_events(entry: Entry, body: Body) -> Iterator[Event]:
+    """The stream of a Claude or GPT request as event dicts."""
+    client = _sdk(entry, STREAM_IDLE)
+    method = client.messages.create if entry["protocol"] == "anthropic" else client.responses.create
+    for event in _create(method, body):
         yield event.to_dict()
+
+
+def _interaction_events(entry: Entry, body: Body, on_start: Callable[[str], None] | None = None) -> Iterator[Event]:
+    """Yield the events of a background interaction, creating it and reconnecting from the last event_id whenever a
+    connection is cut or falls silent. Because Google replays the subsequent events that lack an event_id, leading
+    events that match those already received after that event_id are skipped. on_start receives the interaction id.
+    Since the generation continues at Google regardless of connection drops, the interaction is not created again;
+    after len(BACKOFF) + 1 consecutive connections that yield no new event, stop with an error naming the interaction."""
+    client = _sdk(entry, INTERACTION_IDLE)
+    interaction_id: str | None = None
+    after: str | None = None
+    unmarked: list[Event] = []
+    quiet = 0
+    opening: Callable[[], Iterable[Any]] = functools.partial(client.interactions.create, **body)
+    while True:
+        again, fresh, cut = list(unmarked), False, None
+        try:
+            for event in opening():
+                data: Event = event.to_dict()
+                if again and data == again[0]:
+                    again.pop(0)
+                    continue
+                again.clear()
+                interaction: dict[str, Any] = data.get("interaction") or {}
+                if interaction_id is None and data.get("event_type") == "interaction.created" and isinstance(created := interaction.get("id"), str):
+                    interaction_id = created
+                    if on_start:
+                        on_start(created)
+                if isinstance(mark := data.get("event_id"), str):
+                    after, unmarked = mark, []
+                else:
+                    unmarked.append(data)
+                fresh = True
+                yield data
+        except SDK_ERRORS as e:
+            if interaction_id is None:
+                raise
+            cut = e
+        if interaction_id is None:
+            return
+        quiet = 0 if fresh else quiet + 1
+        if quiet > len(BACKOFF):
+            reason = f"，最后一次报错：{type(cut).__name__}: {cut}" if cut else ""
+            raise RuntimeError(f"连续 {quiet} 次连接均未读到后台 Interaction {interaction_id} 的新事件{reason}。该 Interaction 可能仍在 Google 服务端生成，可按此 ID 查询。")
+        if quiet:
+            time.sleep(BACKOFF[quiet - 1])
+        opening = functools.partial(client.interactions.get, interaction_id, stream=True, last_event_id=after)
 
 
 def _failure(error: Exception) -> Exception:
@@ -481,9 +516,9 @@ def _unverified(error: Exception) -> _Unverified | None:
 SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClientError, TransportError, httpx2.HTTPError, OSError)
 
 
-def stream(entry: Entry, body: Body, timeout: float = 1800, on_start: Callable[[str], None] | None = None) -> Reply:
+def stream(entry: Entry, body: Body, on_start: Callable[[str], None] | None = None) -> Reply:
     """One request; on_start receives the id of a background interaction as soon as Google has created it."""
-    reply = _streamed(entry, body, timeout, on_start)
+    reply = _streamed(entry, body, on_start)
     if not reply.text and not reply.refusal and not reply.paused:
         where = f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""
         # Gemini may call search although the request offers no tools; the interaction then completes on that call.
@@ -494,29 +529,15 @@ def stream(entry: Entry, body: Body, timeout: float = 1800, on_start: Callable[[
     return reply
 
 
-def _streamed(entry: Entry, body: Body, timeout: float, on_start: Callable[[str], None] | None) -> Reply:
-    read = READERS[entry["protocol"]]
-    started: list[str] = []
+def _streamed(entry: Entry, body: Body, on_start: Callable[[str], None] | None) -> Reply:
     try:
-        try:
-            return read(_sdk_events(entry, body, timeout, started, on_start))
-        except _Ended:
-            raise
-        except (Retryable, *SDK_ERRORS) as cut:
-            if not started:
-                raise
-            last: Exception = cut
-        # A background interaction goes on at Google after its stream is cut. It is read again from the start rather
-        # than started again; each reading gets as far as the generation has got.
-        for attempt in range(1, REPLAYS + 1):
-            time.sleep(5 * attempt)
-            try:
-                return read(_replay(entry, started[0], timeout))
-            except _Ended:
-                raise
-            except (Retryable, *SDK_ERRORS) as again:
-                last = again
-        raise Retryable(f"{type(last).__name__}: {last}（后台 Interaction {started[0]} 可能仍在 Google 那边生成）") from None
+        match entry["protocol"]:
+            case "gemini-interactions":
+                return _read_interactions(_interaction_events(entry, body, on_start))
+            case "anthropic":
+                return _read_anthropic(_sdk_events(entry, body))
+            case "openai-responses":
+                return _read_responses(_sdk_events(entry, body))
     except SDK_ERRORS as e:
         raise _failure(e) from None
     except RefreshError as e:
@@ -729,7 +750,7 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
     return out
 
 
-def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True, timeout: float = 1800,
+def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True,
          on_start: Callable[[str], None] | None = None, on_retry: Callable[[int, Exception], None] | None = None) -> Reply:
     """Answers the conversation's last user turn. Failures a later attempt can get past are sent again after BACKOFF;
     a paused search turn is continued. Once per call, an interaction Google no longer keeps, or a part of an earlier
@@ -742,7 +763,7 @@ def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = Fa
         while True:
             request = body(entry, conv, effort, search, advance, reply if reply and reply.paused else None)
             try:
-                part_reply = stream(entry, request, timeout, on_start)
+                part_reply = stream(entry, request, on_start)
                 break
             except _Gone as e:
                 # Only an interaction the request went on from can be gone; a 404 otherwise is a wrong model or address.
