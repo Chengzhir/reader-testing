@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.15"
-# dependencies = ["anthropic>=2.8", "openai>=3.49", "google-genai>=3.1"]
+# dependencies = ["anthropic>=2.8", "openai>=3.51", "google-genai>=3.3"]
 # ///
 """Consult a model from the reader-testing config in a conversation kept on disk.
 
