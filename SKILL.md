@@ -248,7 +248,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 | 字段 | 含义 |
 | --- | --- |
 | `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站）。脚本经三家的官方 SDK（google-genai、openai、anthropic）发送请求 |
-| `base_url` | 接口地址，写到 API 版本为止，与官方文档里的地址形式相同；官方地址见示例文件。Agent Platform 的地址含项目 ID 与区域（`https://aiplatform.googleapis.com/v1/projects/<项目 ID>/locations/global`），脚本据此按 Agent Platform 的方式创建 Google 的客户端。中转站填中转站给出的地址 |
+| `base_url` | 接口地址，写到 API 版本为止，与官方文档里的地址形式相同；官方地址见示例文件。Agent Platform 的地址含项目 ID 与区域（`https://aiplatform.googleapis.com/v1beta1/projects/<项目 ID>/locations/global`），脚本据此按 Agent Platform 的方式创建 Google 的客户端。中转站填中转站给出的地址 |
 | `model` | 模型名 |
 | `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 Gemini 接口设为 `medium`，调用者按任务的推理需求，通过两个脚本的 `--effort` 调高或调低；GPT 接口设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
 | `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |

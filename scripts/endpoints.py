@@ -3,7 +3,7 @@
 The config lists endpoints by name. Each entry says which wire protocol to speak and where; models.py makes the
 calls through each provider's official SDK:
   - "gemini-interactions": Google's Interactions API, at AI Studio (base_url .../v1beta, an API key) or at Agent
-                           Platform (base_url .../v1/projects/<project>/locations/<location>, OAuth credentials).
+                           Platform (base_url .../v1beta1/projects/<project>/locations/<location>, OAuth credentials).
   - "openai-responses":    OpenAI Responses API or a relay that speaks it.
   - "anthropic":           Anthropic Messages API or a relay that speaks it.
 Keys come from the entry ("api_key"), or from a file it names ("api_key_file"). A Google entry can name an OAuth
