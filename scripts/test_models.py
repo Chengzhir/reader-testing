@@ -1,3 +1,5 @@
+# These tests check how models classifies errors and answers, which it does in private functions and classes.
+# pyright: reportPrivateUsage=false
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator

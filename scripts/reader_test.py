@@ -387,7 +387,7 @@ def run(a: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     units = frozen([unit if isinstance(unit, str) else Media.of(unit["file"]) for unit in stored], out / "files")
     conv = Conversation(Path(a.persona).read_text().strip(), endpoint=a.endpoint, model=entry["model"])
-    result = {"mode": mode, "fields": list(fields), "endpoint": a.endpoint, "model": entry["model"], "steps": []}
+    result: dict[str, Any] = {"mode": mode, "fields": list(fields), "endpoint": a.endpoint, "model": entry["model"], "steps": []}
     current = Run(entry, effort, path, conv, result)
     try:
         match mode:

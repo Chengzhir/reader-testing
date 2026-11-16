@@ -1,6 +1,6 @@
 [tool.pyright]
 include = ["scripts"]
 pythonVersion = "3.15"
-typeCheckingMode = "standard"
+typeCheckingMode = "strict"
 venvPath = "."
 venv = ".venv"

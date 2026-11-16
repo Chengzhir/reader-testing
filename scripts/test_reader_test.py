@@ -11,7 +11,7 @@ from unittest import mock
 
 import models
 import reader_test
-from endpoints import Entry, WireProtocol
+from endpoints import Entry
 from models import Conversation, Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]

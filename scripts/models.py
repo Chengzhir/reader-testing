@@ -303,7 +303,7 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
             case {"event_type": "step.delta", "delta": {"type": "text", "text": str(piece)}}:
                 parts.add(ev.get("index"), piece)
             case {"event_type": "step.delta", "delta": {"type": "thought_summary", "content": content}}:
-                pieces: list[Any] = content if isinstance(content, list) else [content]
+                pieces: list[Any] = cast(list[Any], content) if isinstance(content, list) else [content]
                 for summary in pieces:
                     if isinstance(summary, dict) and isinstance(piece := cast(dict[str, Any], summary).get("text"), str):
                         thought.add(ev.get("index"), piece)
@@ -342,11 +342,11 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
     for ev in events:
         index = ev.get("index")
         match ev:
-            case {"type": "content_block_start", "content_block": dict(block)} if isinstance(index, int):
-                blocks[index] = dict(block)
+            case {"type": "content_block_start", "content_block": {**started}} if isinstance(index, int):
+                block = blocks[index] = dict(started)
                 if block.get("type") == "server_tool_use":
                     searches += 1
-            case {"type": "content_block_delta", "delta": dict(delta)} if isinstance(index, int):
+            case {"type": "content_block_delta", "delta": {**delta}} if isinstance(index, int):
                 block = blocks.setdefault(index, {"type": "text", "text": ""})
                 match delta:
                     case {"type": "text_delta", "text": str(piece)}:
@@ -358,7 +358,7 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
                         block["signature"] = block.get("signature", "") + piece
                     case {"type": "input_json_delta", "partial_json": str(piece)}:
                         block["_partial"] = block.get("_partial", "") + piece
-                    case {"type": "citations_delta", "citation": dict(citation)}:
+                    case {"type": "citations_delta", "citation": {**citation}}:
                         block.setdefault("citations", []).append(citation)
                         parts.cite(index, citation)
                     case _:
@@ -663,7 +663,7 @@ def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list
         if system := turn.get("system"):
             messages.append({"role": "system", "content": system})
     # Anthropic takes at most four breakpoints; the earliest go first, the latest ones are where later calls read.
-    marked = [b for m in messages if isinstance(m["content"], list) for b in m["content"] if "cache_control" in b]
+    marked = [b for m in messages if isinstance(content := m["content"], list) for b in cast(list[Body], content) if "cache_control" in b]
     for block in marked[:-4]:
         del block["cache_control"]
     return messages
