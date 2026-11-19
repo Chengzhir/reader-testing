@@ -11,6 +11,7 @@ The client secret file is the one Google Cloud gives for an OAuth client of the 
 Google's consent page in the browser and writes the endpoint's credentials_file as authorized_user JSON, the format
 gcloud's application-default login writes.
 """
+
 # google-auth-oauthlib and requests-oauthlib ship no type information.
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 import argparse
@@ -25,14 +26,18 @@ SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--config")
     parser.add_argument("endpoint")
     parser.add_argument("client_secret")
     args = parser.parse_args()
     entry = endpoints.endpoint(endpoints.load(args.config), args.endpoint)
     if not (credentials_file := entry.get("credentials_file")):
-        raise SystemExit(f"endpoints.{args.endpoint} 没有 credentials_file，不知道把凭据写到哪里。")
+        raise SystemExit(
+            f"endpoints.{args.endpoint} 没有 credentials_file，不知道把凭据写到哪里。"
+        )
     if "installed" not in json.loads(Path(args.client_secret).read_text()):
         raise SystemExit(f"{args.client_secret} 不是桌面应用类型的 OAuth 客户端。")
     flow = InstalledAppFlow.from_client_secrets_file(args.client_secret, SCOPES)
@@ -45,14 +50,22 @@ def main() -> None:
         authorization_prompt_message="在浏览器里打开授权页面（没有自动打开时，手动访问这个地址）：\n{url}",
         success_message="已收到授权结果，可以关闭这个页面。",
         # A refresh token comes only with offline access, and again for a client already authorized only with consent.
-        access_type="offline", prompt="consent")
+        access_type="offline",
+        prompt="consent",
+    )
     target = Path(credentials_file).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     # Google's libraries for other languages tell credential files apart by the type field.
-    target.write_text(json.dumps(json.loads(credentials.to_json()) | {"type": "authorized_user"}, indent=2))
+    target.write_text(
+        json.dumps(
+            json.loads(credentials.to_json()) | {"type": "authorized_user"}, indent=2
+        )
+    )
     print(f"凭据已写入 {target}。")
     if lifetime := flow.oauth2session.token.get("refresh_token_expires_in"):
-        print(f"这个刷新令牌 {round(lifetime / 86400)} 天后失效（应用处于测试状态）；把应用发布为正式状态后重新授权，就没有这个期限。")
+        print(
+            f"这个刷新令牌 {round(lifetime / 86400)} 天后失效（应用处于测试状态）；把应用发布为正式状态后重新授权，就没有这个期限。"
+        )
 
 
 if __name__ == "__main__":

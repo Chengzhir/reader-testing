@@ -11,6 +11,7 @@ of its own, from the reader's notes, and its conversation starts once the last u
 reading, the restatement, the questions and the open questions take a turn each; the material, or the notes, go with
 the first turn that asks for anything.
 """
+
 import argparse
 import hashlib
 import json
@@ -60,21 +61,39 @@ def array(items: Body) -> Body:
 
 
 def record(**properties: Body) -> Body:
-    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
 
 
-UNIT_SCHEMAS: dict[str, Body] = {"bindings": array(record(expression=STRING, means=STRING, unsure=BOOLEAN)), "belief": STRING,
-                                 "revised": {"type": ["string", "null"]}, "expect": STRING, "outside_knowledge": array(STRING)}
-WHOLE_SCHEMAS: dict[str, Body] = {"bindings": array(record(unit=INTEGER, expression=STRING, means=STRING, unsure=BOOLEAN)),
-                                  "reread": array(record(unit=INTEGER, why=STRING)), "outside_knowledge": array(record(unit=INTEGER, fact=STRING))}
+UNIT_SCHEMAS: dict[str, Body] = {
+    "bindings": array(record(expression=STRING, means=STRING, unsure=BOOLEAN)),
+    "belief": STRING,
+    "revised": {"type": ["string", "null"]},
+    "expect": STRING,
+    "outside_knowledge": array(STRING),
+}
+WHOLE_SCHEMAS: dict[str, Body] = {
+    "bindings": array(
+        record(unit=INTEGER, expression=STRING, means=STRING, unsure=BOOLEAN)
+    ),
+    "reread": array(record(unit=INTEGER, why=STRING)),
+    "outside_knowledge": array(record(unit=INTEGER, fact=STRING)),
+}
 LOOKBACK = record(lookback=array(INTEGER), why=STRING)
 RESTATED = record(restatement=STRING)
 ANSWERED = record(answers=array(record(q=STRING, a=STRING)))
 OPINED = record(opinions=array(record(n=INTEGER, a=STRING)))
 # restatement is asked once the material is read, in a turn of its own.
 type Mode = Literal["whole", "incremental", "notes"]
-FIELDS_OF: dict[Mode, tuple[str, ...]] = {"whole": (*WHOLE_FIELDS, "restatement"), "incremental": (*UNIT_FIELDS, "restatement"),
-                                         "notes": (*UNIT_FIELDS, "restatement")}
+FIELDS_OF: dict[Mode, tuple[str, ...]] = {
+    "whole": (*WHOLE_FIELDS, "restatement"),
+    "incremental": (*UNIT_FIELDS, "restatement"),
+    "notes": (*UNIT_FIELDS, "restatement"),
+}
 MATERIAL_HEAD = "下面是一份材料，按顺序分成带编号的单元：\n"
 REPORT = "读完以后只输出一个 JSON 对象，字段：\n{fields}"
 # Only for a material with files. A part of a picture can point elsewhere as words do; and models misread lines,
@@ -93,9 +112,16 @@ NO_OFFER = "这一步不能申请查阅。"
 NOTES_READ = "你刚读完一份材料，现在看不到原文，只有你的笔记：\n{notes}\n\n"
 RESTATE = '用你自己的话，按顺序复述这份材料讲的机制或要点。只输出一个 JSON 对象：{"restatement": "你的复述"}'
 QUESTIONS = '回答下面的问题。只输出一个 JSON 对象：{{"answers": [{{"q": "问题", "a": "你的回答"}}]}}\n{questions}'
-OPEN = ('下面的问题没有标准答案，按你自己的知识、立场与目的回答：说出针对的是什么（{cite}），理由是什么。'
-        '只输出一个 JSON 对象：{{"opinions": [{{"n": 题号, "a": "你的回答"}}]}}\n{questions}')
-TURN_NAMES = {"report": "读后报告", "restatement": "复述", "questions": "理解题", "opinions": "开放题"}
+OPEN = (
+    "下面的问题没有标准答案，按你自己的知识、立场与目的回答：说出针对的是什么（{cite}），理由是什么。"
+    '只输出一个 JSON 对象：{{"opinions": [{{"n": 题号, "a": "你的回答"}}]}}\n{questions}'
+)
+TURN_NAMES = {
+    "report": "读后报告",
+    "restatement": "复述",
+    "questions": "理解题",
+    "opinions": "开放题",
+}
 DECLINED_ADVICE = (
     "Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒。可以改动以下三处之一再重跑：\n"
     "1. 类别为 reasoning_extraction 时，在人设文件里如实说出待测文字的作者（如“一个 AI 助手”）。"
@@ -147,10 +173,13 @@ def sentences(par: str) -> list[str]:
     while i < len(par):
         cur += par[i]
         # The period of a list number ("1.") or of initials ("P.S.", "e.g.") does not end a sentence.
-        if par[i] in END or (par[i] == "." and par[i + 1:i + 2] == " "
-                             and not re.fullmatch(r"(\d+|[A-Za-z])\.", cur.strip())
-                             and not re.search(r"(^|\s)([A-Za-z]\.)+[A-Za-z]\.$", cur)):
-            while par[i + 1:i + 2] and par[i + 1] in CLOSE:
+        if par[i] in END or (
+            par[i] == "."
+            and par[i + 1 : i + 2] == " "
+            and not re.fullmatch(r"(\d+|[A-Za-z])\.", cur.strip())
+            and not re.search(r"(^|\s)([A-Za-z]\.)+[A-Za-z]\.$", cur)
+        ):
+            while par[i + 1 : i + 2] and par[i + 1] in CLOSE:
                 i += 1
                 cur += par[i]
             out.append(cur.strip())
@@ -203,13 +232,21 @@ def retried(attempt: int, error: Exception) -> None:
     print(f"retry {attempt}: {error}", file=sys.stderr, flush=True)
 
 
-def ask(entry: Entry, conv: Conversation, segments: Sequence[Segment], effort: str | None, schema: Body,
-        advance: bool = True) -> tuple[Parsed, list[Usage]]:
+def ask(
+    entry: Entry,
+    conv: Conversation,
+    segments: Sequence[Segment],
+    effort: str | None,
+    schema: Body,
+    advance: bool = True,
+) -> tuple[Parsed, list[Usage]]:
     """Adds a user turn and gets its answer, given in JSON that conforms to schema, with the usage of the call. A
     refused turn leaves the conversation as it was."""
     conv.turns.append(models.user_turn(segments))
     try:
-        reply = models.send(entry, conv, effort, advance=advance, schema=schema, on_retry=retried)
+        reply = models.send(
+            entry, conv, effort, advance=advance, schema=schema, on_retry=retried
+        )
     except (streams.Retryable, RuntimeError) as e:
         raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
     # A refusal is reported, not worked around: changing the request is the caller's decision.
@@ -223,6 +260,7 @@ def ask(entry: Entry, conv: Conversation, segments: Sequence[Segment], effort: s
 @dataclass
 class Run:
     """A run's result and the reader's conversation, both written out after every step."""
+
     entry: Entry
     effort: str | None
     path: Path
@@ -237,9 +275,17 @@ class Run:
             raise Declined()
         return step
 
-    def turn(self, k: int | str, segments: Sequence[Segment], schema: Body, last: bool = False) -> Parsed:
+    def turn(
+        self,
+        k: int | str,
+        segments: Sequence[Segment],
+        schema: Body,
+        last: bool = False,
+    ) -> Parsed:
         """One turn of the conversation; the last turn of a run leaves no cache breakpoint for a later call to read."""
-        reply, usage = ask(self.entry, self.conv, segments, self.effort, schema, advance=not last)
+        reply, usage = ask(
+            self.entry, self.conv, segments, self.effort, schema, advance=not last
+        )
         return self.record({"k": k, "reply": reply, "usage": usage})["reply"]
 
 
@@ -251,7 +297,11 @@ def visual(units: Iterable[Unit], fields: Collection[str]) -> str:
 
 def shown(unit: Unit) -> list[Segment]:
     """A unit as the reader sees it; a file goes after its name."""
-    return [(unit, False)] if isinstance(unit, str) else [(f"（{Path(unit.path).name}）\n", False), (unit, False)]
+    return (
+        [(unit, False)]
+        if isinstance(unit, str)
+        else [(f"（{Path(unit.path).name}）\n", False), (unit, False)]
+    )
 
 
 def numbered(k: int, unit: Unit) -> list[Segment]:
@@ -259,7 +309,11 @@ def numbered(k: int, unit: Unit) -> list[Segment]:
 
 
 def material(units: Sequence[Unit]) -> list[Segment]:
-    return [(MATERIAL_HEAD, False), *(piece for k, unit in enumerate(units, 1) for piece in numbered(k, unit)), ("\n", False)]
+    return [
+        (MATERIAL_HEAD, False),
+        *(piece for k, unit in enumerate(units, 1) for piece in numbered(k, unit)),
+        ("\n", False),
+    ]
 
 
 # A turn after reading: its name in the result, its prompt and the schema of its answer.
@@ -272,46 +326,113 @@ def after_reading(fields: Collection[str], key: Key, cite: str) -> list[Asked]:
     if "restatement" in fields:
         turns.append(("restatement", RESTATE, RESTATED))
     if asked := [q["q"] for q in key.get("questions", [])]:
-        turns.append(("questions", QUESTIONS.format(questions="\n".join(f"- {q}" for q in asked)), ANSWERED))
+        turns.append(
+            (
+                "questions",
+                QUESTIONS.format(questions="\n".join(f"- {q}" for q in asked)),
+                ANSWERED,
+            )
+        )
     if asked := [q["q"] for q in key.get("open_questions", [])]:
-        turns.append(("opinions", OPEN.format(cite=cite, questions="\n".join(f"{n}. {q}" for n, q in enumerate(asked, 1))), OPINED))
+        turns.append(
+            (
+                "opinions",
+                OPEN.format(
+                    cite=cite,
+                    questions="\n".join(f"{n}. {q}" for n, q in enumerate(asked, 1)),
+                ),
+                OPINED,
+            )
+        )
     return turns
 
 
 def ask_turns(run: Run, turns: Sequence[Asked], lead: Sequence[Segment] = ()) -> None:
     """Asks the turns in order; lead (the material, or the notes) goes with the first."""
     for i, (k, text, schema) in enumerate(turns):
-        run.turn(k, models.merged([*(lead if i == 0 else ()), (text, False)]), schema, last=i == len(turns) - 1)
+        run.turn(
+            k,
+            models.merged([*(lead if i == 0 else ()), (text, False)]),
+            schema,
+            last=i == len(turns) - 1,
+        )
 
 
-def whole_turns(units: Sequence[Unit], fields: Collection[str], key: Key) -> list[Asked]:
+def whole_turns(
+    units: Sequence[Unit], fields: Collection[str], key: Key
+) -> list[Asked]:
     names = [name for name in WHOLE_FIELDS if name in fields]
-    asked = REPORT.format(fields="\n".join(WHOLE_FIELDS[name] for name in names)) + visual(units, names)
-    report = [("report", asked, record(**{name: WHOLE_SCHEMAS[name] for name in names}))] if names else []
+    asked = REPORT.format(
+        fields="\n".join(WHOLE_FIELDS[name] for name in names)
+    ) + visual(units, names)
+    report = (
+        [("report", asked, record(**{name: WHOLE_SCHEMAS[name] for name in names}))]
+        if names
+        else []
+    )
     return report + after_reading(fields, key, "涉及具体内容时写出单元编号")
 
 
-def run_incremental(run: Run, units: Sequence[Unit], fields: Collection[str], key: Key) -> None:
+def run_incremental(
+    run: Run, units: Sequence[Unit], fields: Collection[str], key: Key
+) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     asked = UNIT_ASK.format(fields="\n".join(UNIT_FIELDS[name] for name in names))
     schema = record(**{name: UNIT_SCHEMAS[name] for name in names})
     after = after_reading(fields, key, "涉及具体内容时写出单元编号")
     for k, unit in enumerate(units, 1):
         lead = [(UNITS_FIRST, False)] if k == 1 else []
-        run.turn(k, models.merged([*lead, *numbered(k, unit), (f"\n{asked}{visual([unit], names)}", False)]), schema, last=k == len(units) and not after)
+        run.turn(
+            k,
+            models.merged(
+                [
+                    *lead,
+                    *numbered(k, unit),
+                    (f"\n{asked}{visual([unit], names)}", False),
+                ]
+            ),
+            schema,
+            last=k == len(units) and not after,
+        )
         print(f"unit {k}/{len(units)}", flush=True)
     ask_turns(run, after)
 
 
-def notes_prompt(units: Sequence[Unit], k: int, notes: list[str], looked: list[int], budget: int, cap: int, lookback: int,
-                 names: Sequence[str]) -> list[Segment]:
+def notes_prompt(
+    units: Sequence[Unit],
+    k: int,
+    notes: list[str],
+    looked: list[int],
+    budget: int,
+    cap: int,
+    lookback: int,
+    names: Sequence[str],
+) -> list[Segment]:
     # The head is the same in every step, so a cache breakpoint closes it.
-    recalled = [("你申请查阅的单元：\n", False), *(piece for i in looked for piece in numbered(i, units[i - 1]))] if looked else []
+    recalled = (
+        [
+            ("你申请查阅的单元：\n", False),
+            *(piece for i in looked for piece in numbered(i, units[i - 1])),
+        ]
+        if looked
+        else []
+    )
     offer = OFFER.format(budget=budget) if budget else NO_OFFER
-    asked = "\n".join([*(UNIT_FIELDS[name] for name in names), NOTES_FIELD.format(cap=cap)])
+    asked = "\n".join(
+        [*(UNIT_FIELDS[name] for name in names), NOTES_FIELD.format(cap=cap)]
+    )
     seen = [units[k - 1], *(units[i - 1] for i in looked)]
-    tail = [("\n".join(f"- {x}" for x in notes) or "（还没有笔记）", False), ("\n", False), *recalled,
-            (NOTES_NOW.format(k=k, n=len(units)), False), *shown(units[k - 1]), (f"\n\n{offer}只输出一个 JSON 对象，字段：\n{asked}{visual(seen, names)}", False)]
+    tail = [
+        ("\n".join(f"- {x}" for x in notes) or "（还没有笔记）", False),
+        ("\n", False),
+        *recalled,
+        (NOTES_NOW.format(k=k, n=len(units)), False),
+        *shown(units[k - 1]),
+        (
+            f"\n\n{offer}只输出一个 JSON 对象，字段：\n{asked}{visual(seen, names)}",
+            False,
+        ),
+    ]
     return [(NOTES_HEAD.format(cap=cap, lookback=lookback), True), *models.merged(tail)]
 
 
@@ -322,7 +443,15 @@ def notes_schema(names: Sequence[str], budget: int) -> Body:
     return record(result={"anyOf": [LOOKBACK, report]}) if budget else report
 
 
-def notes_step(run: Run, units: Sequence[Unit], k: int, notes: list[str], cap: int, lookback: int, names: Sequence[str]) -> Step:
+def notes_step(
+    run: Run,
+    units: Sequence[Unit],
+    k: int,
+    notes: list[str],
+    cap: int,
+    lookback: int,
+    names: Sequence[str],
+) -> Step:
     """Reads unit k from the notes, in calls of their own; lookup stays offered while it can show units the reader has
     not had back."""
     looked: list[int] = []
@@ -332,30 +461,63 @@ def notes_step(run: Run, units: Sequence[Unit], k: int, notes: list[str], cap: i
     while True:
         budget = min(lookback, k - 1) - len(looked) if offered else 0
         prompt = notes_prompt(units, k, notes, looked, budget, cap, lookback, names)
-        reply, used = ask(run.entry, Conversation(run.conv.system), prompt, run.effort, notes_schema(names, budget), advance=False)
+        reply, used = ask(
+            run.entry,
+            Conversation(run.conv.system),
+            prompt,
+            run.effort,
+            notes_schema(names, budget),
+            advance=False,
+        )
         if budget and "result" in reply:
             reply = cast(Parsed, reply["result"])
         usage += used
         if "lookback" not in reply or not budget:
-            return {"k": k, "lookback": looked, "why": reasons, "reply": reply, "usage": usage}
+            return {
+                "k": k,
+                "lookback": looked,
+                "why": reasons,
+                "reply": reply,
+                "usage": usage,
+            }
         requested = reply["lookback"]
         wanted = cast(list[Any], requested) if isinstance(requested, list) else []
-        grant = [i for i in dict.fromkeys(wanted) if isinstance(i, int) and 1 <= i < k and i not in looked][:budget]
+        grant = [
+            i
+            for i in dict.fromkeys(wanted)
+            if isinstance(i, int) and 1 <= i < k and i not in looked
+        ][:budget]
         if grant:
             looked += grant
             reasons.append(reply.get("why"))
         offered = bool(grant)
 
 
-def run_notes(run: Run, units: Sequence[Unit], fields: Collection[str], key: Key, cap: int, lookback: int) -> None:
+def run_notes(
+    run: Run,
+    units: Sequence[Unit],
+    fields: Collection[str],
+    key: Key,
+    cap: int,
+    lookback: int,
+) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     notes: list[str] = []
     for k in range(1, len(units) + 1):
         step = run.record(notes_step(run, units, k, notes, cap, lookback, names))
-        print(f"unit {k}/{len(units)} lookback={step.get('lookback') or '-'}", flush=True)
+        print(
+            f"unit {k}/{len(units)} lookback={step.get('lookback') or '-'}", flush=True
+        )
         notes = [str(x)[:120] for x in step["reply"].get("notes", notes)][:cap]
     # The notes reader has no text to cite by number, only what it remembers.
-    lead = [(NOTES_READ.format(notes="\n".join(f"- {x}" for x in notes) or "（没有笔记）"), False)]
+    lead = [
+        (
+            NOTES_READ.format(
+                notes="\n".join(f"- {x}" for x in notes) or "（没有笔记）"
+            ),
+            False,
+        )
+    ]
     ask_turns(run, after_reading(fields, key, "涉及具体内容时写出你记得的说法"), lead)
 
 
@@ -368,7 +530,9 @@ def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
             out.append(unit)
             continue
         source = Path(unit.path)
-        target = store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
+        target = (
+            store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
+        )
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
@@ -378,26 +542,45 @@ def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
 
 def run(a: argparse.Namespace) -> None:
     entry = endpoints.endpoint(endpoints.load(a.config), a.endpoint, a.model)
-    effort: str | None = None if a.effort == "default" else a.effort or entry.get("effort")
+    effort: str | None = (
+        None if a.effort == "default" else a.effort or entry.get("effort")
+    )
     mode: Mode = a.mode
     fields: tuple[str, ...] = FIELDS_OF[mode] if a.fields is None else tuple(a.fields)
     if unknown := [name for name in fields if name not in FIELDS_OF[mode]]:
-        raise SystemExit(f"{mode} 模式没有字段 {'、'.join(unknown)}；可选的字段：{'、'.join(FIELDS_OF[mode])}")
+        raise SystemExit(
+            f"{mode} 模式没有字段 {'、'.join(unknown)}；可选的字段：{'、'.join(FIELDS_OF[mode])}"
+        )
     if mode == "incremental" and not any(name in UNIT_FIELDS for name in fields):
-        raise SystemExit(f"递增模式至少要选一个逐单元报告的字段：{'、'.join(UNIT_FIELDS)}。")
+        raise SystemExit(
+            f"递增模式至少要选一个逐单元报告的字段：{'、'.join(UNIT_FIELDS)}。"
+        )
     key: Key = json.loads(Path(a.key).read_text()) if a.key else {}
     stored: list[StoredUnit] = json.loads(Path(a.units).read_text())
     if mode == "whole" and not whole_turns([], fields, key):
-        raise SystemExit("通读模式没有要读者回答的：选一个字段，或者在 key.json 里写问题。")
+        raise SystemExit(
+            "通读模式没有要读者回答的：选一个字段，或者在 key.json 里写问题。"
+        )
     out = Path(a.out)
     # Named by model: one endpoint runs several models, and the report labels each result by its file.
     path = out / f"{mode}-{re.sub(r'[^\w.-]+', '_', entry['model'])}.json"
     if path.exists():
         raise SystemExit(f"{path} 已经存在；重跑时换一个 --out 目录。")
     out.mkdir(parents=True, exist_ok=True)
-    units = frozen([unit if isinstance(unit, str) else Media.of(unit["file"]) for unit in stored], out / "files")
-    conv = Conversation(Path(a.persona).read_text().strip(), endpoint=a.endpoint, model=entry["model"])
-    result: dict[str, Any] = {"mode": mode, "fields": list(fields), "endpoint": a.endpoint, "model": entry["model"], "steps": []}
+    units = frozen(
+        [unit if isinstance(unit, str) else Media.of(unit["file"]) for unit in stored],
+        out / "files",
+    )
+    conv = Conversation(
+        Path(a.persona).read_text().strip(), endpoint=a.endpoint, model=entry["model"]
+    )
+    result: dict[str, Any] = {
+        "mode": mode,
+        "fields": list(fields),
+        "endpoint": a.endpoint,
+        "model": entry["model"],
+        "steps": [],
+    }
     current = Run(entry, effort, path, conv, result)
     try:
         match mode:
@@ -409,9 +592,15 @@ def run(a: argparse.Namespace) -> None:
                 run_notes(current, units, fields, key, a.notes_cap, a.lookback)
     except Declined:
         step = result["steps"][-1]
-        where = f"第 {step['k']} 个单元" if isinstance(step["k"], int) else f"读完以后的“{TURN_NAMES[step['k']]}”一轮"
-        raise SystemExit(f"{a.endpoint}（{entry['model']}）在{where}被 Anthropic 的安全分类器拒答，类别为 {step['reply']['refusal']}；"
-                         f"已完成的步骤保存在 {path}。\n{DECLINED_ADVICE}") from None
+        where = (
+            f"第 {step['k']} 个单元"
+            if isinstance(step["k"], int)
+            else f"读完以后的“{TURN_NAMES[step['k']]}”一轮"
+        )
+        raise SystemExit(
+            f"{a.endpoint}（{entry['model']}）在{where}被 Anthropic 的安全分类器拒答，类别为 {step['reply']['refusal']}；"
+            f"已完成的步骤保存在 {path}。\n{DECLINED_ADVICE}"
+        ) from None
     print(f"saved {path} ({len(result['steps'])} steps)")
     print(usage_line(result["steps"]))
 
@@ -437,7 +626,10 @@ def usage_line(steps: Iterable[Mapping[str, Any]]) -> str:
         for usage in step.get("usage", []):
             calls += 1
             add("", usage)
-    return f"usage: calls={calls} " + " ".join(f"{k}={round(v, 4) if isinstance(v, float) else v}" for k, v in sorted(total.items()))
+    return f"usage: calls={calls} " + " ".join(
+        f"{k}={round(v, 4) if isinstance(v, float) else v}"
+        for k, v in sorted(total.items())
+    )
 
 
 def opinion_lines(key: Key, runs: Iterable[tuple[str, Mapping[str, Any]]]) -> list[str]:
@@ -447,7 +639,11 @@ def opinion_lines(key: Key, runs: Iterable[tuple[str, Mapping[str, Any]]]) -> li
         lines.append(f"\nQ{n}: {q['q']}")
         for name, result in runs:
             for s in result["steps"]:
-                lines += [f"- {name}: {o.get('a')}" for o in s["reply"].get("opinions", []) if str(o.get("n")) == str(n)]
+                lines += [
+                    f"- {name}: {o.get('a')}"
+                    for o in s["reply"].get("opinions", [])
+                    if str(o.get("n")) == str(n)
+                ]
     return lines
 
 
@@ -456,7 +652,9 @@ def report(a: argparse.Namespace) -> None:
     want: dict[int, list[Referent]] = {}
     for r in key.get("referents", []):
         want.setdefault(r["unit"], []).append(r)
-    runs: list[tuple[str, dict[str, Any]]] = [(path, json.loads(Path(path).read_text())) for path in a.runs]
+    runs: list[tuple[str, dict[str, Any]]] = [
+        (path, json.loads(Path(path).read_text())) for path in a.runs
+    ]
     for path, result in runs:
         print(f"\n## {path}")
         print(usage_line(result["steps"]))
@@ -470,16 +668,28 @@ def report(a: argparse.Namespace) -> None:
                 continue
             for b in r.get("bindings", []):
                 u = b.get("unit", k)
-                exp = [x for x in want.get(u, []) if x["expression"] in str(b.get("expression", ""))]
-                flag = "unsure " if str(b.get("unsure", "")).lower() in ("true", "1", "yes") else ""
+                exp = [
+                    x
+                    for x in want.get(u, [])
+                    if x["expression"] in str(b.get("expression", ""))
+                ]
+                flag = (
+                    "unsure "
+                    if str(b.get("unsure", "")).lower() in ("true", "1", "yes")
+                    else ""
+                )
                 if exp or flag:
-                    print(f"[{u}] {flag}{b.get('expression')} -> {b.get('means')} | key: {exp[0]['means'] if exp else '-'}")
+                    print(
+                        f"[{u}] {flag}{b.get('expression')} -> {b.get('means')} | key: {exp[0]['means'] if exp else '-'}"
+                    )
             if r.get("revised"):
                 print(f"[{k}] revised: {r['revised']}")
             for o in r.get("outside_knowledge", []):
                 print(f"[{k}] outside: {o}")
             if s.get("lookback"):
-                print(f"[{k}] lookback {s['lookback']}: {' | '.join(map(str, s.get('why', [])))}")
+                print(
+                    f"[{k}] lookback {s['lookback']}: {' | '.join(map(str, s.get('why', [])))}"
+                )
             for x in r.get("reread", []):
                 print(f"[{x.get('unit')}] reread: {x.get('why')}")
             if "restatement" in r:
@@ -495,8 +705,14 @@ def split(a: argparse.Namespace) -> None:
     # A file that is not text is one unit, read as it is.
     path = Path(a.text)
     mime = mimetypes.guess_type(path)[0]
-    units = [Media.of(path.resolve())] if mime and not mime.startswith("text/") else split_units(path.read_text(), path.parent)
-    stored: list[StoredUnit] = [unit if isinstance(unit, str) else {"file": unit.path} for unit in units]
+    units = (
+        [Media.of(path.resolve())]
+        if mime and not mime.startswith("text/")
+        else split_units(path.read_text(), path.parent)
+    )
+    stored: list[StoredUnit] = [
+        unit if isinstance(unit, str) else {"file": unit.path} for unit in units
+    ]
     Path(a.out).write_text(json.dumps(stored, ensure_ascii=False, indent=1))
     for i, unit in enumerate(units, 1):
         print(f"[{i}] {unit[:100] if isinstance(unit, str) else unit.path}")
@@ -505,23 +721,50 @@ def split(a: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("split", help="split a text file into units.json and print them numbered")
-    s.add_argument("text"); s.add_argument("--out", required=True)
+    s = sub.add_parser(
+        "split", help="split a text file into units.json and print them numbered"
+    )
+    s.add_argument("text")
+    s.add_argument("--out", required=True)
     r = sub.add_parser("run", help="have one model read units.json as the persona")
-    r.add_argument("--units", required=True); r.add_argument("--key")
-    r.add_argument("--persona", required=True, help="人设文件，作为读者对话的系统指令，以“你是……”开头")
+    r.add_argument("--units", required=True)
+    r.add_argument("--key")
+    r.add_argument(
+        "--persona",
+        required=True,
+        help="人设文件，作为读者对话的系统指令，以“你是……”开头",
+    )
     r.add_argument("--mode", choices=list(FIELDS_OF), required=True)
-    r.add_argument("--fields", nargs="*", help="读者报告的字段，默认是这个模式的全部字段；不跟字段名时，读者只回答 key.json 里的问题。"
-                   "whole：bindings reread outside_knowledge restatement；incremental 与 notes：bindings belief revised expect outside_knowledge restatement；"
-                   "restatement 在读完以后单独一轮复述")
+    r.add_argument(
+        "--fields",
+        nargs="*",
+        help="读者报告的字段，默认是这个模式的全部字段；不跟字段名时，读者只回答 key.json 里的问题。"
+        "whole：bindings reread outside_knowledge restatement；incremental 与 notes：bindings belief revised expect outside_knowledge restatement；"
+        "restatement 在读完以后单独一轮复述",
+    )
     r.add_argument("--endpoint", required=True, help="配置文件 endpoints 里的接口名")
-    r.add_argument("--out", required=True, help="保存结果与读者对话的目录；里面已有这个模式与模型的结果时报错退出")
-    r.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时用配置里的 model")
-    r.add_argument("--config", help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json")
-    r.add_argument("--effort", help="覆盖配置里这个接口的推理强度；default 表示不传思考参数，由模型取默认值")
-    r.add_argument("--notes-cap", type=int, default=5); r.add_argument("--lookback", type=int, default=2)
+    r.add_argument(
+        "--out",
+        required=True,
+        help="保存结果与读者对话的目录；里面已有这个模式与模型的结果时报错退出",
+    )
+    r.add_argument(
+        "--model",
+        help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时用配置里的 model",
+    )
+    r.add_argument(
+        "--config",
+        help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json",
+    )
+    r.add_argument(
+        "--effort",
+        help="覆盖配置里这个接口的推理强度；default 表示不传思考参数，由模型取默认值",
+    )
+    r.add_argument("--notes-cap", type=int, default=5)
+    r.add_argument("--lookback", type=int, default=2)
     p = sub.add_parser("report", help="print what to score, against the key")
-    p.add_argument("runs", nargs="+"); p.add_argument("--key")
+    p.add_argument("runs", nargs="+")
+    p.add_argument("--key")
     a = ap.parse_args()
     match a.cmd:
         case "split":

@@ -8,6 +8,7 @@ directory of that run, whose frontmatter leaves out the user's own skills, rules
 new directory under the system temp directory and takes the turn's files there, the only files the model can open:
 agy treats the whole repository around its working directory as the workspace, so the directory must lie in none.
 """
+
 import json
 import shutil
 import subprocess
@@ -33,6 +34,7 @@ type Piece = str | Path
 class Request:
     """One turn for agy: the conversation it continues, or for a new conversation its instruction; the tools the turn
     needs, which a continued conversation already has; and the message."""
+
     conversation: str | None
     instruction: str
     tools: tuple[str, ...]
@@ -43,20 +45,28 @@ class Request:
 def tools(search: bool, finish: bool) -> tuple[str, ...]:
     """The tools of a conversation: files to open, search, and finish, through which agy takes an answer in a JSON
     schema."""
-    return ("view_file", *(("search_web",) if search else ()), *(("finish",) if finish else ()))
+    return (
+        "view_file",
+        *(("search_web",) if search else ()),
+        *(("finish",) if finish else ()),
+    )
 
 
 def _agent(request: Request) -> str:
     listed = "\n".join(f"  - {tool}" for tool in request.tools)
-    return (f"---\nname: {AGENT}\ndescription: Conversation from the reader-testing skill.\ntools:\n{listed}\nmainAgent: true\nsubagent: false\n"
-            f"inheritCustomizations: false\nexcludeDefaultComponents: true\n---\n{request.instruction}\n")
+    return (
+        f"---\nname: {AGENT}\ndescription: Conversation from the reader-testing skill.\ntools:\n{listed}\nmainAgent: true\nsubagent: false\n"
+        f"inheritCustomizations: false\nexcludeDefaultComponents: true\n---\n{request.instruction}\n"
+    )
 
 
 def _outside_repositories(workspace: Path) -> None:
     for folder in (workspace, *workspace.parents):
         if (folder / ".git").exists():
-            raise RuntimeError(f"临时目录 {workspace} 位于 git 仓库 {folder} 内，agy 会将整个仓库当作工作区，使模型能够读取其中的文件。"
-                               "请将临时目录（Python 依次读取环境变量 TMPDIR、TEMP、TMP）指向仓库以外的目录后重试。")
+            raise RuntimeError(
+                f"临时目录 {workspace} 位于 git 仓库 {folder} 内，agy 会将整个仓库当作工作区，使模型能够读取其中的文件。"
+                "请将临时目录（Python 依次读取环境变量 TMPDIR、TEMP、TMP）指向仓库以外的目录后重试。"
+            )
 
 
 def _message(request: Request, workspace: Path) -> str:
@@ -77,10 +87,23 @@ def _message(request: Request, workspace: Path) -> str:
     return text
 
 
-def command(entry: Entry, request: Request, effort: str | None, workspace: Path) -> list[str]:
+def command(
+    entry: Entry, request: Request, effort: str | None, workspace: Path
+) -> list[str]:
     if not (program := shutil.which("agy")):
-        raise RuntimeError("未找到 agy 命令。请确认已安装 Antigravity CLI，且 agy 所在目录已加入 PATH。")
-    args = [program, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", entry["model"]]
+        raise RuntimeError(
+            "未找到 agy 命令。请确认已安装 Antigravity CLI，且 agy 所在目录已加入 PATH。"
+        )
+    args = [
+        program,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--model",
+        entry["model"],
+    ]
     if effort:
         args += ["--effort", effort]
     if request.conversation:
@@ -93,20 +116,42 @@ def command(entry: Entry, request: Request, effort: str | None, workspace: Path)
     return args
 
 
-def run(entry: Entry, request: Request, effort: str | None, on_start: Callable[[str], None] | None = None) -> Reply:
+def run(
+    entry: Entry,
+    request: Request,
+    effort: str | None,
+    on_start: Callable[[str], None] | None = None,
+) -> Reply:
     """Runs agy for one turn. A conversation agy no longer has is replaced by a new one, which agy reports with another
-    id; that raises Gone before the model answers, so the turns can go as text instead."""
-    with tempfile.TemporaryDirectory(prefix="reader-testing-agy-") as folder, tempfile.TemporaryFile("w+", encoding="utf-8") as errors:
+    id; that raises Gone before the model answers, so the turns can go as text instead.
+    """
+    with (
+        tempfile.TemporaryDirectory(prefix="reader-testing-agy-") as folder,
+        tempfile.TemporaryFile("w+", encoding="utf-8") as errors,
+    ):
         workspace = Path(folder)
         _outside_repositories(workspace)
         if not request.conversation:
             (workspace / ".agents" / "agents").mkdir(parents=True)
-            (workspace / ".agents" / "agents" / f"{AGENT}.md").write_text(_agent(request))
-        line = json.dumps({"event": "user", "message": {"content": _message(request, workspace)}}, ensure_ascii=False)
+            (workspace / ".agents" / "agents" / f"{AGENT}.md").write_text(
+                _agent(request)
+            )
+        line = json.dumps(
+            {"event": "user", "message": {"content": _message(request, workspace)}},
+            ensure_ascii=False,
+        )
         # A caller with no console of its own would otherwise have Windows open a terminal window for agy.
         windowless = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        process = subprocess.Popen(command(entry, request, effort, workspace), cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=errors, text=True, encoding="utf-8", creationflags=windowless)
+        process = subprocess.Popen(
+            command(entry, request, effort, workspace),
+            cwd=workspace,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+            encoding="utf-8",
+            creationflags=windowless,
+        )
         assert process.stdin and process.stdout
         process.stdin.write(line + "\n")
         process.stdin.close()
@@ -121,14 +166,18 @@ def run(entry: Entry, request: Request, effort: str | None, on_start: Callable[[
         return _reply(events, request, process.returncode, errors.read())
 
 
-def _events(lines: Any, continuing: str | None, on_start: Callable[[str], None] | None) -> list[Event]:
+def _events(
+    lines: Any, continuing: str | None, on_start: Callable[[str], None] | None
+) -> list[Event]:
     events: list[Event] = []
     for line in lines:
         if not line.startswith("{"):
             continue
         event: Event = json.loads(line)
         events.append(event)
-        if event.get("event") == "init" and isinstance(started := event.get("conversation_id"), str):
+        if event.get("event") == "init" and isinstance(
+            started := event.get("conversation_id"), str
+        ):
             if continuing and started != continuing:
                 raise Gone(f"agy 中未找到对话 {continuing}")
             if on_start and not continuing:
@@ -137,26 +186,43 @@ def _events(lines: Any, continuing: str | None, on_start: Callable[[str], None] 
 
 
 def _reply(events: list[Event], request: Request, code: int, errors: str) -> Reply:
-    result: dict[str, Any] | None = next((e["result"] for e in events if e.get("event") == "result"), None)
+    result: dict[str, Any] | None = next(
+        (e["result"] for e in events if e.get("event") == "result"), None
+    )
     if result is None:
-        raise RuntimeError(f"agy 未返回结果（退出码 {code}）；标准错误输出：{errors.strip()[-1500:]}")
-    steps: list[dict[str, Any]] = [e["step_update"] for e in events if e.get("event") == "step_update" and e["step_update"].get("state") == "DONE"]
+        raise RuntimeError(
+            f"agy 未返回结果（退出码 {code}）；标准错误输出：{errors.strip()[-1500:]}"
+        )
+    steps: list[dict[str, Any]] = [
+        e["step_update"]
+        for e in events
+        if e.get("event") == "step_update" and e["step_update"].get("state") == "DONE"
+    ]
     if result.get("status") != "SUCCESS":
         raise _failure(str(result.get("error") or result.get("status")), steps)
     searches = sum(step.get("tool_name") == "search_web" for step in steps)
     if request.schema:
         # A result keeps the structured output of an earlier turn when this one did not call finish.
         if not any(step.get("step_type") == "finish" for step in steps):
-            raise RuntimeError(f"agy 本轮中模型未通过 finish 工具提交 JSON；回答开头：{str(result.get('response'))[:200]!r}")
+            raise RuntimeError(
+                f"agy 本轮中模型未通过 finish 工具提交 JSON；回答开头：{str(result.get('response'))[:200]!r}"
+            )
         text = json.dumps(result.get("structured_output"), ensure_ascii=False)
     elif any(step.get("step_type") == "finish" for step in steps):
         text = _without_finish(events).removesuffix("\n")
     else:
         text = str(result.get("response") or "").removesuffix("\n")
     if not text:
-        raise RuntimeError(f"agy 返回的回答缺少正文；标准错误输出：{errors.strip()[-1500:]}")
-    conversation = {"conversation_id": result["conversation_id"], "tools": list(request.tools)}
-    return Reply(text, result.get("usage") or {}, searches=searches, raw=(conversation,))
+        raise RuntimeError(
+            f"agy 返回的回答缺少正文；标准错误输出：{errors.strip()[-1500:]}"
+        )
+    conversation = {
+        "conversation_id": result["conversation_id"],
+        "tools": list(request.tools),
+    }
+    return Reply(
+        text, result.get("usage") or {}, searches=searches, raw=(conversation,)
+    )
 
 
 def _without_finish(events: list[Event]) -> str:
@@ -173,7 +239,11 @@ def _without_finish(events: list[Event]) -> str:
             texts[index] = texts.get(index, "") + str(step.get("text_delta") or "")
         elif step.get("step_type") == "finish":
             finishes.add(index)
-    return "".join(text for index, text in sorted(texts.items()) if index + 1 not in finishes or not _is_json(text))
+    return "".join(
+        text
+        for index, text in sorted(texts.items())
+        if index + 1 not in finishes or not _is_json(text)
+    )
 
 
 def _is_json(text: str) -> bool:
@@ -190,6 +260,8 @@ def _failure(error: str, steps: list[dict[str, Any]]) -> Exception:
     retried by then, is made again in the same conversation, so what the provider has cached of the conversation
     still serves it; the conversation then holds the turn a second time."""
     detail = f"agy：{error}"
-    if error.startswith("Eligibility check failed") or any(step.get("step_type") == "user_input" for step in steps):
+    if error.startswith("Eligibility check failed") or any(
+        step.get("step_type") == "user_input" for step in steps
+    ):
         return Retryable(detail)
     return RuntimeError(detail)

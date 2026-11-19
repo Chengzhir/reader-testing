@@ -14,6 +14,7 @@ on a later turn adds an instruction from that turn on. A reader-testing run save
 way, so the reader can be asked further. Attachments are sent from copies named by their content in
 <out>/consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
 """
+
 import argparse
 import hashlib
 import re
@@ -38,7 +39,9 @@ from models import Conversation, Media, Segment
 RULES = Path(__file__).resolve().parent.parent / "rules"
 REDIRECT_TIMEOUT = 10
 # Google's grounding links, as a citation's address or written into an answer (agy writes them as Markdown links).
-REDIRECT = re.compile(r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w\-=]+")
+REDIRECT = re.compile(
+    r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w\-=]+"
+)
 
 
 def snapshot(path: str | Path, store: Path) -> Media:
@@ -71,20 +74,35 @@ def _target(entry: Entry, url: str) -> str:
     except urllib.error.HTTPError as e:
         with e:
             location = e.headers.get("location")
-        return urllib.parse.urljoin(url, location) if 300 <= e.code < 400 and location else url
+        return (
+            urllib.parse.urljoin(url, location)
+            if 300 <= e.code < 400 and location
+            else url
+        )
     except OSError:
         return url
 
 
-def resolve(entry: Entry, citations: Iterable[streams.Citation], text: str) -> dict[str, str]:
+def resolve(
+    entry: Entry, citations: Iterable[streams.Citation], text: str
+) -> dict[str, str]:
     """Google's grounding links are short-lived redirects; map each, cited or written in the answer, to the page it
     points at."""
-    links = list(dict.fromkeys([*(c.url for c in citations if REDIRECT.fullmatch(c.url)), *REDIRECT.findall(text)]))
+    links = list(
+        dict.fromkeys(
+            [
+                *(c.url for c in citations if REDIRECT.fullmatch(c.url)),
+                *REDIRECT.findall(text),
+            ]
+        )
+    )
     with ThreadPoolExecutor(max_workers=8) as pool:
         return dict(zip(links, pool.map(partial(_target, entry), links)))
 
 
-def with_sources(text: str, citations: Iterable[streams.Citation], targets: dict[str, str]) -> str:
+def with_sources(
+    text: str, citations: Iterable[streams.Citation], targets: dict[str, str]
+) -> str:
     """Marks [n] after each cited passage and lists the sources, numbered by first citation."""
     numbers: dict[str, int] = {}
     titles: dict[str, str] = {}
@@ -105,30 +123,66 @@ def instructions(paths: list[str] | None) -> str:
     """The text of the system instruction files in order; none gives no instruction."""
     if paths == ["none"]:
         return ""
-    return "\n\n".join(Path(p).read_text().strip() for p in paths or [str(RULES / "consult.md")])
+    return "\n\n".join(
+        Path(p).read_text().strip() for p in paths or [str(RULES / "consult.md")]
+    )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="与配置文件里的一个模型对话：征询意见、请它按写作规则审读文字，或者接着问读者测试里的读者。")
+    ap = argparse.ArgumentParser(
+        description="与配置文件里的一个模型对话：征询意见、请它按写作规则审读文字，或者接着问读者测试里的读者。"
+    )
     commands = ap.add_subparsers(dest="command", required=True)
-    ask = commands.add_parser("ask", help="发送一条消息：对话不存在时创建，存在时接着对话")
-    ask.add_argument("--endpoint", help="配置文件 endpoints 里的接口名；新对话默认为 gemini，接着对话时默认沿用这个对话的接口")
-    ask.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型")
+    ask = commands.add_parser(
+        "ask", help="发送一条消息：对话不存在时创建，存在时接着对话"
+    )
+    ask.add_argument(
+        "--endpoint",
+        help="配置文件 endpoints 里的接口名；新对话默认为 gemini，接着对话时默认沿用这个对话的接口",
+    )
+    ask.add_argument(
+        "--model",
+        help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型",
+    )
     ask.add_argument("--config", help="配置文件路径")
-    ask.add_argument("--effort", help="推理强度；不指定时取这个接口配置里的 effort；default 表示不传思考参数")
-    ask.add_argument("--no-search", dest="search", action="store_false", help="这一轮不用联网搜索；配置里标为不支持搜索的接口本来就不用")
-    ask.add_argument("--system", action="append", help="系统指令文件，可以给多次，按顺序拼接；新对话不给时用 rules/consult.md，给 none 表示不设。"
-                     "接着对话时给出，就作为从这一轮起追加的指令")
-    ask.add_argument("--out", default=".", help="对话记录与回复所在的目录，默认为当前目录")
-    ask.add_argument("name"); ask.add_argument("message"); ask.add_argument("attachments", nargs="*", help="随消息发送的文件，按扩展名判断类型")
+    ask.add_argument(
+        "--effort",
+        help="推理强度；不指定时取这个接口配置里的 effort；default 表示不传思考参数",
+    )
+    ask.add_argument(
+        "--no-search",
+        dest="search",
+        action="store_false",
+        help="这一轮不用联网搜索；配置里标为不支持搜索的接口本来就不用",
+    )
+    ask.add_argument(
+        "--system",
+        action="append",
+        help="系统指令文件，可以给多次，按顺序拼接；新对话不给时用 rules/consult.md，给 none 表示不设。"
+        "接着对话时给出，就作为从这一轮起追加的指令",
+    )
+    ask.add_argument(
+        "--out", default=".", help="对话记录与回复所在的目录，默认为当前目录"
+    )
+    ask.add_argument("name")
+    ask.add_argument("message")
+    ask.add_argument(
+        "attachments", nargs="*", help="随消息发送的文件，按扩展名判断类型"
+    )
     a = ap.parse_args()
     out = Path(a.out)
     conv_path = out / f"conv_{a.name}.json"
     conv = Conversation.load(conv_path) if conv_path.exists() else None
     name = a.endpoint or (conv.endpoint if conv and conv.endpoint else "gemini")
     same = conv is not None and name == conv.endpoint
-    entry = endpoints.endpoint(endpoints.load(a.config), name, a.model or (conv.model if conv and same else None))
-    effort: str | None = None if a.effort == "default" else a.effort or entry.get("effort")
+    entry = endpoints.endpoint(
+        endpoints.load(a.config),
+        name,
+        a.model or (conv.model if conv and same else None),
+    )
+    effort: str | None = (
+        None if a.effort == "default" else a.effort or entry.get("effort")
+    )
     added = ""
     if conv is None:
         conv = Conversation(instructions(a.system), endpoint=name, model=entry["model"])
@@ -136,25 +190,46 @@ def main() -> None:
         added = instructions(a.system) if a.system else ""
         conv.endpoint, conv.model = name, entry["model"]
     files = [snapshot(f, out / "consult_attachments") for f in a.attachments]
-    conv.turns.append(models.user_turn(segments(Path(a.message).read_text(), files), system=added))
+    conv.turns.append(
+        models.user_turn(segments(Path(a.message).read_text(), files), system=added)
+    )
     started = time.time()
     try:
         # A long background generation can be looked up at Google by this id while the script waits.
-        reply = models.send(entry, conv, effort, search=a.search, on_start=lambda started: print(f"[{started}]", file=sys.stderr, flush=True),
-                            on_retry=lambda n, e: print(f"[retry {n}: {e}]", file=sys.stderr, flush=True))
+        reply = models.send(
+            entry,
+            conv,
+            effort,
+            search=a.search,
+            on_start=lambda started: print(f"[{started}]", file=sys.stderr, flush=True),
+            on_retry=lambda n, e: print(
+                f"[retry {n}: {e}]", file=sys.stderr, flush=True
+            ),
+        )
     except (streams.Retryable, RuntimeError) as e:
         sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:
-        sys.exit(f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
-                 "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。")
+        sys.exit(
+            f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
+            "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。"
+        )
     models.answered(conv, entry, reply)
     out.mkdir(parents=True, exist_ok=True)
     conv.save(conv_path)
-    reply_path = out / f"reply_{a.name}_{sum(t['role'] == 'assistant' for t in conv.turns)}.md"
+    reply_path = (
+        out / f"reply_{a.name}_{sum(t['role'] == 'assistant' for t in conv.turns)}.md"
+    )
     targets = resolve(entry, reply.citations, reply.text)
-    reply_path.write_text(REDIRECT.sub(lambda link: targets.get(link[0], link[0]), with_sources(reply.text, reply.citations, targets)))
+    reply_path.write_text(
+        REDIRECT.sub(
+            lambda link: targets.get(link[0], link[0]),
+            with_sources(reply.text, reply.citations, targets),
+        )
+    )
     flat = {k: v for k, v in reply.usage.items() if isinstance(v, (int, float))}
-    print(f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n")
+    print(
+        f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n"
+    )
     print(reply_path.read_text())
 
 

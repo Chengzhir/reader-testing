@@ -16,7 +16,10 @@ from models import Conversation
 from streams import Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]
-CLAUDE = cast(Entry, {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"})
+CLAUDE = cast(
+    Entry,
+    {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"},
+)
 
 
 class Sent:
@@ -27,8 +30,16 @@ class Sent:
         self.calls: list[tuple[str, list[str], bool]] = []
         self.schemas: list[dict[str, Any] | None] = []
 
-    def __call__(self, entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True,
-                 schema: dict[str, Any] | None = None, **_: Any) -> Reply:
+    def __call__(
+        self,
+        entry: Entry,
+        conv: Conversation,
+        effort: str | None,
+        search: bool = False,
+        advance: bool = True,
+        schema: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> Reply:
         self.calls.append((conv.system, [t["text"] for t in conv.turns], advance))
         self.schemas.append(schema)
         outcome = self.answer(conv)
@@ -42,19 +53,33 @@ def json_reply(payload: dict[str, Any]) -> Reply:
 
 
 class AskTest(unittest.TestCase):
-    def test_an_answer_goes_into_the_conversation_and_a_refusal_leaves_it_as_it_was(self) -> None:
+    def test_an_answer_goes_into_the_conversation_and_a_refusal_leaves_it_as_it_was(
+        self,
+    ) -> None:
         conv = Conversation("你是读者。")
         sent = Sent(lambda c: json_reply({"belief": "好"}))
         with mock.patch.object(models, "send", sent):
-            parsed, usage = reader_test.ask(CLAUDE, conv, [("读", False)], None, reader_test.RESTATED)
-        self.assertEqual((parsed, len(usage), sent.schemas), ({"belief": "好"}, 1, [reader_test.RESTATED]))
+            parsed, usage = reader_test.ask(
+                CLAUDE, conv, [("读", False)], None, reader_test.RESTATED
+            )
+        self.assertEqual(
+            (parsed, len(usage), sent.schemas),
+            ({"belief": "好"}, 1, [reader_test.RESTATED]),
+        )
         self.assertEqual([t["role"] for t in conv.turns], ["user", "assistant"])
-        with mock.patch.object(models, "send", Sent(lambda c: Reply("", {}, refusal="cyber"))):
-            parsed, _ = reader_test.ask(CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED)
+        with mock.patch.object(
+            models, "send", Sent(lambda c: Reply("", {}, refusal="cyber"))
+        ):
+            parsed, _ = reader_test.ask(
+                CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED
+            )
         self.assertEqual((parsed["refusal"], len(conv.turns)), ("cyber", 2))
 
 
-KEY: reader_test.Key = {"questions": [{"q": "槽的编号是什么？", "a": "数组下标"}], "open_questions": [{"q": "还有什么想说的？"}]}
+KEY: reader_test.Key = {
+    "questions": [{"q": "槽的编号是什么？", "a": "数组下标"}],
+    "open_questions": [{"q": "还有什么想说的？"}],
+}
 
 
 class RunTest(unittest.TestCase):
@@ -64,31 +89,73 @@ class RunTest(unittest.TestCase):
         (self.dir / "persona.txt").write_text("你是读者。")
         (self.dir / "key.json").write_text(json.dumps(KEY, ensure_ascii=False))
 
-    def run_reader(self, mode: str, fields: list[str] | None = None, key: bool = True,
-                   answer: Callable[[Conversation], Reply | Exception] = lambda c: json_reply({"belief": "好", "notes": ["记"]})) -> tuple[dict[str, Any], Sent]:
+    def run_reader(
+        self,
+        mode: str,
+        fields: list[str] | None = None,
+        key: bool = True,
+        answer: Callable[[Conversation], Reply | Exception] = lambda c: json_reply(
+            {"belief": "好", "notes": ["记"]}
+        ),
+    ) -> tuple[dict[str, Any], Sent]:
         sent = Sent(answer)
-        args = reader_test.argparse.Namespace(config=None, endpoint="claude", model=None, effort=None, mode=mode, fields=fields,
-                                              key=str(self.dir / "key.json") if key else None, units=str(self.dir / "units.json"),
-                                              persona=str(self.dir / "persona.txt"), out=str(self.dir / "out"), notes_cap=5, lookback=2)
-        with mock.patch.object(reader_test.endpoints, "load", return_value={}), mock.patch.object(reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)), \
-                mock.patch.object(models, "send", sent), contextlib.redirect_stdout(io.StringIO()):
+        args = reader_test.argparse.Namespace(
+            config=None,
+            endpoint="claude",
+            model=None,
+            effort=None,
+            mode=mode,
+            fields=fields,
+            key=str(self.dir / "key.json") if key else None,
+            units=str(self.dir / "units.json"),
+            persona=str(self.dir / "persona.txt"),
+            out=str(self.dir / "out"),
+            notes_cap=5,
+            lookback=2,
+        )
+        with (
+            mock.patch.object(reader_test.endpoints, "load", return_value={}),
+            mock.patch.object(
+                reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)
+            ),
+            mock.patch.object(models, "send", sent),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             reader_test.run(args)
         return json.loads((self.dir / "out" / f"{mode}-m.json").read_text()), sent
 
-    def test_whole_reading_gives_the_material_with_the_first_turn_and_asks_each_kind_of_question_in_a_turn_of_its_own(self) -> None:
+    def test_whole_reading_gives_the_material_with_the_first_turn_and_asks_each_kind_of_question_in_a_turn_of_its_own(
+        self,
+    ) -> None:
         result, sent = self.run_reader("whole")
-        self.assertEqual([s["k"] for s in result["steps"]], ["report", "restatement", "questions", "opinions"])
+        self.assertEqual(
+            [s["k"] for s in result["steps"]],
+            ["report", "restatement", "questions", "opinions"],
+        )
         firsts = [turns[-1] for _, turns, _ in sent.calls]
-        self.assertTrue(firsts[0].startswith(reader_test.MATERIAL_HEAD + "[1] 第一句。\n"))
+        self.assertTrue(
+            firsts[0].startswith(reader_test.MATERIAL_HEAD + "[1] 第一句。\n")
+        )
         self.assertTrue(all("第一句" not in text for text in firsts[1:]))
-        self.assertEqual([advance for *_, advance in sent.calls], [True, True, True, False])
+        self.assertEqual(
+            [advance for *_, advance in sent.calls], [True, True, True, False]
+        )
         self.assertEqual({system for system, *_ in sent.calls}, {"你是读者。"})
-        self.assertEqual(sent.schemas[1:], [reader_test.RESTATED, reader_test.ANSWERED, reader_test.OPINED])
-        self.assertEqual(list((sent.schemas[0] or {})["properties"]), list(reader_test.WHOLE_FIELDS))
+        self.assertEqual(
+            sent.schemas[1:],
+            [reader_test.RESTATED, reader_test.ANSWERED, reader_test.OPINED],
+        )
+        self.assertEqual(
+            list((sent.schemas[0] or {})["properties"]), list(reader_test.WHOLE_FIELDS)
+        )
         saved = Conversation.load(self.dir / "out" / "conv_whole-m.json")
-        self.assertEqual((len(saved.turns), saved.endpoint, saved.model), (8, "claude", "m"))
+        self.assertEqual(
+            (len(saved.turns), saved.endpoint, saved.model), (8, "claude", "m")
+        )
 
-    def test_a_whole_reader_with_no_fields_gets_the_material_with_the_questions(self) -> None:
+    def test_a_whole_reader_with_no_fields_gets_the_material_with_the_questions(
+        self,
+    ) -> None:
         result, sent = self.run_reader("whole", fields=[])
         self.assertEqual([s["k"] for s in result["steps"]], ["questions", "opinions"])
         self.assertIn("槽的编号是什么？", sent.calls[0][1][-1])
@@ -96,36 +163,61 @@ class RunTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "没有要读者回答的"):
             self.run_reader("whole", fields=[], key=False)
 
-    def test_an_incremental_reader_reads_in_one_conversation_and_needs_a_unit_field(self) -> None:
-        result, sent = self.run_reader("incremental", fields=["belief", "restatement"], key=False)
+    def test_an_incremental_reader_reads_in_one_conversation_and_needs_a_unit_field(
+        self,
+    ) -> None:
+        result, sent = self.run_reader(
+            "incremental", fields=["belief", "restatement"], key=False
+        )
         self.assertEqual([s["k"] for s in result["steps"]], [1, 2, 3, "restatement"])
         self.assertEqual([len(turns) for _, turns, _ in sent.calls], [1, 3, 5, 7])
-        self.assertTrue(sent.calls[0][1][0].startswith(reader_test.UNITS_FIRST + "[1] 第一句。"))
+        self.assertTrue(
+            sent.calls[0][1][0].startswith(reader_test.UNITS_FIRST + "[1] 第一句。")
+        )
         self.assertIn("belief：", sent.calls[1][1][-1])
         with self.assertRaisesRegex(SystemExit, "递增模式至少要选一个"):
             self.run_reader("incremental", fields=["restatement"])
 
-    def test_a_notes_reader_reads_each_unit_in_a_call_of_its_own_and_answers_from_its_notes(self) -> None:
+    def test_a_notes_reader_reads_each_unit_in_a_call_of_its_own_and_answers_from_its_notes(
+        self,
+    ) -> None:
         result, sent = self.run_reader("notes", fields=["belief"])
-        self.assertEqual([s["k"] for s in result["steps"]], [1, 2, 3, "questions", "opinions"])
+        self.assertEqual(
+            [s["k"] for s in result["steps"]], [1, 2, 3, "questions", "opinions"]
+        )
         self.assertEqual([len(turns) for _, turns, _ in sent.calls[:3]], [1, 1, 1])
-        self.assertTrue(sent.calls[3][1][-1].startswith(reader_test.NOTES_READ.format(notes="- 记")))
+        self.assertTrue(
+            sent.calls[3][1][-1].startswith(reader_test.NOTES_READ.format(notes="- 记"))
+        )
         self.assertIn("你记得的说法", sent.calls[4][1][-1])
 
-    def test_a_refusal_ends_the_run_with_what_was_done_saved_and_a_result_already_there_is_not_overwritten(self) -> None:
+    def test_a_refusal_ends_the_run_with_what_was_done_saved_and_a_result_already_there_is_not_overwritten(
+        self,
+    ) -> None:
         def refuse_second(conv: Conversation) -> Reply:
-            return Reply("", {}, refusal="reasoning_extraction") if len(conv.turns) > 1 else json_reply({"belief": "好"})
-        with self.assertRaisesRegex(SystemExit, "第 2 个单元被 Anthropic 的安全分类器拒答"):
+            return (
+                Reply("", {}, refusal="reasoning_extraction")
+                if len(conv.turns) > 1
+                else json_reply({"belief": "好"})
+            )
+
+        with self.assertRaisesRegex(
+            SystemExit, "第 2 个单元被 Anthropic 的安全分类器拒答"
+        ):
             self.run_reader("incremental", fields=["belief"], answer=refuse_second)
         saved = json.loads((self.dir / "out" / "incremental-m.json").read_text())
         self.assertEqual([s["k"] for s in saved["steps"]], [1, 2])
         with self.assertRaisesRegex(SystemExit, "已经存在"):
             self.run_reader("incremental", fields=["belief"])
 
-    def test_a_file_of_the_material_is_read_from_a_copy_that_keeps_its_name(self) -> None:
+    def test_a_file_of_the_material_is_read_from_a_copy_that_keeps_its_name(
+        self,
+    ) -> None:
         image = self.dir / "a.png"
         image.write_bytes(b"\x89PNG\x00\xff")
-        (self.dir / "units.json").write_text(json.dumps(["第一句。", {"file": str(image)}], ensure_ascii=False))
+        (self.dir / "units.json").write_text(
+            json.dumps(["第一句。", {"file": str(image)}], ensure_ascii=False)
+        )
         _, sent = self.run_reader("whole", fields=["bindings"], key=False)
         copies = list((self.dir / "out" / "files").rglob("a.png"))
         self.assertEqual(len(copies), 1)
@@ -134,60 +226,141 @@ class RunTest(unittest.TestCase):
 
 
 class NotesStepTest(unittest.TestCase):
-    def run_step(self, k: int, *replies: dict[str, Any]) -> tuple[reader_test.Step, list[str]]:
+    def run_step(
+        self, k: int, *replies: dict[str, Any]
+    ) -> tuple[reader_test.Step, list[str]]:
         queue = iter(replies)
         sent = Sent(lambda c: json_reply(next(queue)))
-        current = reader_test.Run(CLAUDE, None, Path("unused.json"), Conversation("你是读者。"))
+        current = reader_test.Run(
+            CLAUDE, None, Path("unused.json"), Conversation("你是读者。")
+        )
         with mock.patch.object(models, "send", sent):
             step = reader_test.notes_step(current, UNITS, k, ["笔记"], 5, 2, ["belief"])
         return step, [turns[-1] for _, turns, _ in sent.calls]
 
     def test_lookup_is_granted_within_the_budget_and_its_reason_kept(self) -> None:
-        step, prompts = self.run_step(3, {"result": {"lookback": [1, 1, 2, 9], "why": "找主语"}}, {"notes": []})
-        self.assertEqual((step["reply"], step.get("lookback"), step.get("why")), ({"notes": []}, [1, 2], ["找主语"]))
+        step, prompts = self.run_step(
+            3, {"result": {"lookback": [1, 1, 2, 9], "why": "找主语"}}, {"notes": []}
+        )
+        self.assertEqual(
+            (step["reply"], step.get("lookback"), step.get("why")),
+            ({"notes": []}, [1, 2], ["找主语"]),
+        )
         self.assertIn("这一步还能申请 2 个单元", prompts[0])
         self.assertIn("这一步不能申请查阅", prompts[1])
         self.assertIn("你申请查阅的单元：\n[1] 第一句。\n[2] 第二句。", prompts[1])
 
     def test_a_request_for_nothing_new_withdraws_the_offer_once(self) -> None:
-        step, prompts = self.run_step(3, {"result": {"lookback": [1]}}, {"result": {"lookback": [1]}}, {"lookback": [2]})
-        self.assertEqual((step.get("lookback"), step["reply"], len(prompts)), ([1], {"lookback": [2]}, 3))
+        step, prompts = self.run_step(
+            3,
+            {"result": {"lookback": [1]}},
+            {"result": {"lookback": [1]}},
+            {"lookback": [2]},
+        )
+        self.assertEqual(
+            (step.get("lookback"), step["reply"], len(prompts)),
+            ([1], {"lookback": [2]}, 3),
+        )
         self.assertIn("这一步还能申请 1 个单元", prompts[1])
         self.assertIn("这一步不能申请查阅", prompts[2])
 
-
-    def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(self) -> None:
-        offered, closed = reader_test.notes_schema(["belief"], 2), reader_test.notes_schema(["belief"], 0)
+    def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(
+        self,
+    ) -> None:
+        offered, closed = reader_test.notes_schema(
+            ["belief"], 2
+        ), reader_test.notes_schema(["belief"], 0)
         choices = offered["properties"]["result"]["anyOf"]
-        self.assertEqual((choices[0], choices[1], closed), (reader_test.LOOKBACK, closed, closed))
+        self.assertEqual(
+            (choices[0], choices[1], closed), (reader_test.LOOKBACK, closed, closed)
+        )
         self.assertEqual(closed["required"], ["belief", "notes"])
-        self.assertIsNone(models.mismatch({"result": {"belief": "好", "notes": []}}, offered))
-        self.assertIsNotNone(models.mismatch({"result": {"lookback": [1], "why": "", "belief": "好"}}, offered))
+        self.assertIsNone(
+            models.mismatch({"result": {"belief": "好", "notes": []}}, offered)
+        )
+        self.assertIsNotNone(
+            models.mismatch(
+                {"result": {"lookback": [1], "why": "", "belief": "好"}}, offered
+            )
+        )
 
 
 class ReportTest(unittest.TestCase):
-    def test_report_lists_each_turn_s_answers_and_every_reader_under_each_open_question(self) -> None:
+    def test_report_lists_each_turn_s_answers_and_every_reader_under_each_open_question(
+        self,
+    ) -> None:
         runs: list[tuple[str, dict[str, Any]]] = [
-            ("out/a/whole-argon.json", {"steps": [{"k": "questions", "reply": {"answers": [{"q": "槽的编号是什么？", "a": "下标"}]}},
-                                                  {"k": "opinions", "reply": {"opinions": [{"n": 1, "a": "想问 flip 要不要关"}]}}]}),
-            ("out/b/notes-claude.json", {"steps": [{"k": 1, "reply": {"belief": "好"}}, {"k": "opinions", "reply": {"opinions": [{"n": "1", "a": "没有"}]}}]}),
+            (
+                "out/a/whole-argon.json",
+                {
+                    "steps": [
+                        {
+                            "k": "questions",
+                            "reply": {
+                                "answers": [{"q": "槽的编号是什么？", "a": "下标"}]
+                            },
+                        },
+                        {
+                            "k": "opinions",
+                            "reply": {
+                                "opinions": [{"n": 1, "a": "想问 flip 要不要关"}]
+                            },
+                        },
+                    ]
+                },
+            ),
+            (
+                "out/b/notes-claude.json",
+                {
+                    "steps": [
+                        {"k": 1, "reply": {"belief": "好"}},
+                        {
+                            "k": "opinions",
+                            "reply": {"opinions": [{"n": "1", "a": "没有"}]},
+                        },
+                    ]
+                },
+            ),
         ]
-        self.assertEqual(reader_test.opinion_lines(KEY, runs),
-                         ["\nQ1: 还有什么想说的？", "- out/a/whole-argon.json: 想问 flip 要不要关", "- out/b/notes-claude.json: 没有"])
+        self.assertEqual(
+            reader_test.opinion_lines(KEY, runs),
+            [
+                "\nQ1: 还有什么想说的？",
+                "- out/a/whole-argon.json: 想问 flip 要不要关",
+                "- out/b/notes-claude.json: 没有",
+            ],
+        )
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "r.json")
             path.write_text(json.dumps(runs[0][1], ensure_ascii=False))
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                reader_test.report(reader_test.argparse.Namespace(runs=[str(path)], key=None))
+                reader_test.report(
+                    reader_test.argparse.Namespace(runs=[str(path)], key=None)
+                )
         self.assertIn("[questions] Q: 槽的编号是什么？ A: 下标", printed.getvalue())
 
 
 class UsageTest(unittest.TestCase):
     def test_usage_is_summed_across_steps_and_nested_fields(self) -> None:
         steps: list[dict[str, Any]] = [
-            {"usage": [{"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 40}}]},
-            {"usage": [{"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 0}}, {"prompt_tokens": 50}]},
+            {
+                "usage": [
+                    {
+                        "prompt_tokens": 100,
+                        "prompt_tokens_details": {"cached_tokens": 40},
+                    }
+                ]
+            },
+            {
+                "usage": [
+                    {
+                        "prompt_tokens": 50,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    },
+                    {"prompt_tokens": 50},
+                ]
+            },
             {"usage": [{"attribution": {"items": {"msg_1": {"input_tokens": 7}}}}]},
             {"k": "old run without usage"},
         ]
@@ -200,22 +373,59 @@ class UsageTest(unittest.TestCase):
 
 class SplitTest(unittest.TestCase):
     def test_list_number_stays_with_its_item(self) -> None:
-        units = reader_test.split_units("On six paths:\n\n1. Image rects. They stay open.\n2. Converted frames.\n")
-        self.assertEqual(units, ["On six paths:", "1. Image rects.", "They stay open.", "2. Converted frames."])
+        units = reader_test.split_units(
+            "On six paths:\n\n1. Image rects. They stay open.\n2. Converted frames.\n"
+        )
+        self.assertEqual(
+            units,
+            [
+                "On six paths:",
+                "1. Image rects.",
+                "They stay open.",
+                "2. Converted frames.",
+            ],
+        )
 
     def test_initials_do_not_end_a_sentence(self) -> None:
-        units = reader_test.split_units("P.S. Since changes are reviewed here, e.g. this one. Next.\n")
-        self.assertEqual(units, ["P.S. Since changes are reviewed here, e.g. this one.", "Next."])
+        units = reader_test.split_units(
+            "P.S. Since changes are reviewed here, e.g. this one. Next.\n"
+        )
+        self.assertEqual(
+            units, ["P.S. Since changes are reviewed here, e.g. this one.", "Next."]
+        )
 
-    def test_an_image_line_naming_a_local_file_becomes_that_file_and_a_non_text_input_one_unit(self) -> None:
+    def test_an_image_line_naming_a_local_file_becomes_that_file_and_a_non_text_input_one_unit(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as d:
             image = Path(d, "a.png")
             image.write_bytes(b"\x89PNG")
-            units = reader_test.split_units("第一句。\n\n![图](a.png)\n\n![远程](https://x.example/y.png)\n", Path(d))
-            self.assertEqual(units, ["第一句。", models.Media(str(image.resolve()), "image/png"), "![远程](https://x.example/y.png)"])
-            with contextlib.chdir(d), mock.patch.object(sys, "argv", ["reader_test.py", "split", "a.png", "--out", "units.json"]), contextlib.redirect_stdout(io.StringIO()):
+            units = reader_test.split_units(
+                "第一句。\n\n![图](a.png)\n\n![远程](https://x.example/y.png)\n",
+                Path(d),
+            )
+            self.assertEqual(
+                units,
+                [
+                    "第一句。",
+                    models.Media(str(image.resolve()), "image/png"),
+                    "![远程](https://x.example/y.png)",
+                ],
+            )
+            with (
+                contextlib.chdir(d),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["reader_test.py", "split", "a.png", "--out", "units.json"],
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 reader_test.main()
-                self.assertEqual(json.loads(Path("units.json").read_text()), [{"file": str(image.resolve())}])
+                self.assertEqual(
+                    json.loads(Path("units.json").read_text()),
+                    [{"file": str(image.resolve())}],
+                )
 
 
 if __name__ == "__main__":

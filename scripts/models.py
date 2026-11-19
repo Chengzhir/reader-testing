@@ -10,6 +10,7 @@ rejected, go with their readable thinking before the answer: in an unsigned thin
 thinking block if the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, as an unsigned
 thought step for Gemini, and in a transcript ahead of the turn for agy, whose input takes text only.
 """
+
 import base64
 import json
 import mimetypes
@@ -29,6 +30,7 @@ from streams import Body, Citation, Reply, Usage
 class Media:
     """A file the model reads as it is: as text when its bytes are UTF-8, whatever its extension, otherwise inline with
     the MIME type its extension gives."""
+
     path: str
     mime: str
 
@@ -55,6 +57,7 @@ PAUSES = 5
 
 class Origin(TypedDict):
     """The endpoint that produced an answer, which alone can read its raw output; model is kept for the record."""
+
     protocol: str
     base_url: str
     model: str
@@ -83,18 +86,30 @@ class Turn(TypedDict):
 @dataclass(slots=True)
 class Conversation:
     """A system instruction and turns; turns alternate user and assistant, a user turn last when sent. endpoint and
-    model name the config entry the conversation is held with, so a later turn can go on with the same."""
+    model name the config entry the conversation is held with, so a later turn can go on with the same.
+    """
+
     system: str = ""
     turns: list[Turn] = field(default_factory=lambda: list[Turn]())
     endpoint: str = ""
     model: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return {"system": self.system, "endpoint": self.endpoint, "model": self.model, "turns": self.turns}
+        return {
+            "system": self.system,
+            "endpoint": self.endpoint,
+            "model": self.model,
+            "turns": self.turns,
+        }
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Conversation:
-        return cls(data.get("system", ""), cast(list[Turn], data.get("turns", [])), data.get("endpoint", ""), data.get("model", ""))
+        return cls(
+            data.get("system", ""),
+            cast(list[Turn], data.get("turns", [])),
+            data.get("endpoint", ""),
+            data.get("model", ""),
+        )
 
     @classmethod
     def load(cls, path: Path) -> Conversation:
@@ -108,7 +123,9 @@ class Conversation:
 def user_turn(segments: Sequence[Segment], system: str = "") -> Turn:
     """A user turn from text and files; the text of the turn is what a model shown it as text reads. system is an
     instruction that applies from this turn on."""
-    pieces: list[dict[str, Any]] = [{"text": p} if isinstance(p, str) else {"file": p.path} for p, _ in segments]
+    pieces: list[dict[str, Any]] = [
+        {"text": p} if isinstance(p, str) else {"file": p.path} for p, _ in segments
+    ]
     for piece, (_, cached) in zip(pieces, segments):
         if cached:
             piece["cache"] = True
@@ -121,8 +138,14 @@ def user_turn(segments: Sequence[Segment], system: str = "") -> Turn:
 
 def _segments(turn: Turn) -> list[Segment]:
     if "segments" in turn:
-        return [((s["text"] if "text" in s else Media.of(s["file"])), bool(s.get("cache"))) for s in turn["segments"]]
-    return [(turn["text"], False), *((Media.of(f), False) for f in turn.get("files", []))]
+        return [
+            ((s["text"] if "text" in s else Media.of(s["file"])), bool(s.get("cache")))
+            for s in turn["segments"]
+        ]
+    return [
+        (turn["text"], False),
+        *((Media.of(f), False) for f in turn.get("files", [])),
+    ]
 
 
 # OpenAI takes audio by format name, which for these two differs from the MIME subtype.
@@ -135,7 +158,10 @@ def part(piece: Piece, protocol: ApiProtocol, role: str = "user") -> Body:
     Interactions take no plain-text document."""
     if isinstance(piece, str):
         if protocol == "openai-responses":
-            return {"type": "output_text" if role == "assistant" else "input_text", "text": piece}
+            return {
+                "type": "output_text" if role == "assistant" else "input_text",
+                "text": piece,
+            }
         return {"type": "text", "text": piece}
     raw = Path(piece.path).read_bytes()
     if (text := _utf8(raw)) is not None:
@@ -144,19 +170,44 @@ def part(piece: Piece, protocol: ApiProtocol, role: str = "user") -> Body:
     data = base64.b64encode(raw).decode()
     match protocol:
         case "gemini-interactions":
-            return {"type": kind if kind in ("image", "audio", "video") else "document", "mime_type": piece.mime, "data": data}
+            return {
+                "type": kind if kind in ("image", "audio", "video") else "document",
+                "mime_type": piece.mime,
+                "data": data,
+            }
         case "anthropic" if kind == "image":
-            return {"type": "image", "source": {"type": "base64", "media_type": piece.mime, "data": data}}
+            return {
+                "type": "image",
+                "source": {"type": "base64", "media_type": piece.mime, "data": data},
+            }
         case "anthropic" if piece.mime == "application/pdf":
-            return {"type": "document", "source": {"type": "base64", "media_type": piece.mime, "data": data}}
+            return {
+                "type": "document",
+                "source": {"type": "base64", "media_type": piece.mime, "data": data},
+            }
         case "anthropic":
-            raise ValueError(f"Anthropic 的接口不接受 {piece.mime} 类型的文件：{piece.path}")
+            raise ValueError(
+                f"Anthropic 的接口不接受 {piece.mime} 类型的文件：{piece.path}"
+            )
         case "openai-responses" if kind == "image":
-            return {"type": "input_image", "image_url": f"data:{piece.mime};base64,{data}"}
+            return {
+                "type": "input_image",
+                "image_url": f"data:{piece.mime};base64,{data}",
+            }
         case "openai-responses" if kind == "audio":
-            return {"type": "input_audio", "input_audio": {"data": data, "format": AUDIO_FORMATS.get(subtype, subtype)}}
+            return {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": data,
+                    "format": AUDIO_FORMATS.get(subtype, subtype),
+                },
+            }
         case "openai-responses":
-            return {"type": "input_file", "filename": Path(piece.path).name, "file_data": f"data:{piece.mime};base64,{data}"}
+            return {
+                "type": "input_file",
+                "filename": Path(piece.path).name,
+                "file_data": f"data:{piece.mime};base64,{data}",
+            }
 
 
 def _utf8(raw: bytes) -> str | None:
@@ -186,30 +237,47 @@ def search_tools(protocol: ApiProtocol) -> list[Body]:
         case "openai-responses":
             return [{"type": "web_search"}]
         case "anthropic":
-            return [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}]
+            return [
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+            ]
 
 
 def origin(entry: Entry) -> Origin:
-    return {"protocol": entry["protocol"], "base_url": entry.get("base_url", ""), "model": entry["model"]}
+    return {
+        "protocol": entry["protocol"],
+        "base_url": entry.get("base_url", ""),
+        "model": entry["model"],
+    }
 
 
 def _same_endpoint(turn: Turn, entry: Entry) -> bool:
     """Whether the answer came from the endpoint the request goes to, which reads its output unless it has rejected it.
     Every agy entry is the one agy on this machine."""
     made = turn.get("origin")
-    return made is not None and made["protocol"] == entry["protocol"] and made["base_url"] == entry.get("base_url", "") and not turn.get("as_text")
+    return (
+        made is not None
+        and made["protocol"] == entry["protocol"]
+        and made["base_url"] == entry.get("base_url", "")
+        and not turn.get("as_text")
+    )
 
 
 def _as_text(turn: Turn) -> str:
     """An answer for GPT when it cannot read the turn's raw output: the thinking in a <thinking> tag, then the answer."""
     thinking = turn.get("thinking", "")
-    return f"<thinking>\n{thinking}\n</thinking>\n\n{turn['text']}" if thinking else turn["text"]
+    return (
+        f"<thinking>\n{thinking}\n</thinking>\n\n{turn['text']}"
+        if thinking
+        else turn["text"]
+    )
 
 
 def _anthropic_unsigned(turn: Turn) -> list[Body]:
     """An answer for Claude without a signature: an unsigned thinking block (unless dropped), then the text."""
     thinking = "" if turn.get("drop_thinking") else turn.get("thinking", "")
-    blocks: list[Body] = [{"type": "thinking", "thinking": thinking}] if thinking else []
+    blocks: list[Body] = (
+        [{"type": "thinking", "thinking": thinking}] if thinking else []
+    )
     if turn["text"] or not blocks:
         blocks.append({"type": "text", "text": turn["text"]})
     return blocks
@@ -217,12 +285,23 @@ def _anthropic_unsigned(turn: Turn) -> list[Body]:
 
 def _instructions(conv: Conversation) -> str:
     """The system instruction and every instruction a user turn has added, for an endpoint that takes one instruction."""
-    return "\n\n".join(s for s in [conv.system, *(t.get("system", "") for t in conv.turns if t["role"] == "user")] if s)
+    return "\n\n".join(
+        s
+        for s in [
+            conv.system,
+            *(t.get("system", "") for t in conv.turns if t["role"] == "user"),
+        ]
+        if s
+    )
 
 
 def _marker(entry: Entry) -> Body | None:
     ttl = entry.get("cache_ttl")
-    return ({"type": "ephemeral"} | ({"ttl": "1h"} if ttl == "1h" else {})) if ttl else None
+    return (
+        ({"type": "ephemeral"} | ({"ttl": "1h"} if ttl == "1h" else {}))
+        if ttl
+        else None
+    )
 
 
 def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list[Body]:
@@ -231,21 +310,46 @@ def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list
     the last turn should not be cached, at the end of the last user turn."""
     marker = _marker(entry)
     messages: list[Body] = []
-    last_user = max((i for i, t in enumerate(conv.turns) if t["role"] == "user"), default=-1)
+    last_user = max(
+        (i for i, t in enumerate(conv.turns) if t["role"] == "user"), default=-1
+    )
     for i, turn in enumerate(conv.turns):
         if turn["role"] == "assistant":
             raw = turn.get("raw") or []
             replay = _same_endpoint(turn, entry) and bool(raw)
-            messages.append({"role": "assistant", "content": [dict(b) for b in raw] if replay else _anthropic_unsigned(turn)})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": (
+                        [dict(b) for b in raw] if replay else _anthropic_unsigned(turn)
+                    ),
+                }
+            )
             continue
-        blocks = [part(piece, "anthropic") | ({"cache_control": marker} if cached and marker else {}) for piece, cached in _segments(turn)]
-        if marker and advance and i == last_user and blocks and "cache_control" not in blocks[-1]:
+        blocks = [
+            part(piece, "anthropic")
+            | ({"cache_control": marker} if cached and marker else {})
+            for piece, cached in _segments(turn)
+        ]
+        if (
+            marker
+            and advance
+            and i == last_user
+            and blocks
+            and "cache_control" not in blocks[-1]
+        ):
             blocks[-1] = blocks[-1] | {"cache_control": marker}
         messages.append({"role": "user", "content": blocks})
         if system := turn.get("system"):
             messages.append({"role": "system", "content": system})
     # Anthropic takes at most four breakpoints; the earliest go first, the latest ones are where later calls read.
-    marked = [b for m in messages if isinstance(content := m["content"], list) for b in cast(list[Body], content) if "cache_control" in b]
+    marked = [
+        b
+        for m in messages
+        if isinstance(content := m["content"], list)
+        for b in cast(list[Body], content)
+        if "cache_control" in b
+    ]
     for block in marked[:-4]:
         del block["cache_control"]
     return messages
@@ -258,29 +362,66 @@ def _responses_input(conv: Conversation, entry: Entry) -> list[Body]:
             if _same_endpoint(turn, entry) and (raw := turn.get("raw")):
                 items += [dict(item) for item in raw]
             else:
-                items.append({"type": "message", "role": "assistant", "content": [part(_as_text(turn), "openai-responses", "assistant")]})
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            part(_as_text(turn), "openai-responses", "assistant")
+                        ],
+                    }
+                )
             continue
-        pieces = [part(piece, "openai-responses") for piece, _ in merged((p, False) for p, _ in _segments(turn))]
+        pieces = [
+            part(piece, "openai-responses")
+            for piece, _ in merged((p, False) for p, _ in _segments(turn))
+        ]
         items.append({"type": "message", "role": "user", "content": pieces})
     return items
 
 
-def _interactions_input(conv: Conversation, entry: Entry) -> tuple[str | None, list[Body]]:
+def _interactions_input(
+    conv: Conversation, entry: Entry
+) -> tuple[str | None, list[Body]]:
     """The interaction to go on from, the latest of this endpoint, and the turns after it as steps; the whole
     conversation as steps when there is none."""
     start, previous = 0, None
     for i, turn in enumerate(conv.turns):
-        if turn["role"] == "assistant" and _same_endpoint(turn, entry) and turn.get("interaction_id"):
+        if (
+            turn["role"] == "assistant"
+            and _same_endpoint(turn, entry)
+            and turn.get("interaction_id")
+        ):
             start, previous = i + 1, turn.get("interaction_id")
-    return previous, [step for turn in conv.turns[start:] for step in _interactions_steps(turn)]
+    return previous, [
+        step for turn in conv.turns[start:] for step in _interactions_steps(turn)
+    ]
 
 
 def _interactions_steps(turn: Turn) -> list[Body]:
     if turn["role"] == "user":
-        return [{"type": "user_input", "content": [part(piece, "gemini-interactions") for piece, _ in merged((p, False) for p, _ in _segments(turn))]}]
+        return [
+            {
+                "type": "user_input",
+                "content": [
+                    part(piece, "gemini-interactions")
+                    for piece, _ in merged((p, False) for p, _ in _segments(turn))
+                ],
+            }
+        ]
     # Gemini reads a thought step that has no signature, so another model's thinking goes as one before its answer.
-    thought = [{"type": "thought", "summary": [{"type": "text", "text": thinking}]}] if (thinking := turn.get("thinking")) else []
-    return [*thought, {"type": "model_output", "content": [part(turn["text"], "gemini-interactions")]}]
+    thought = (
+        [{"type": "thought", "summary": [{"type": "text", "text": thinking}]}]
+        if (thinking := turn.get("thinking"))
+        else []
+    )
+    return [
+        *thought,
+        {
+            "type": "model_output",
+            "content": [part(turn["text"], "gemini-interactions")],
+        },
+    ]
 
 
 # What leads a message to agy that carries earlier turns or added instructions: the earlier turns of a new
@@ -304,12 +445,16 @@ def _agy_pieces(turn: Turn) -> list[agy.Piece]:
     return out
 
 
-def _agy_message(history: Sequence[Turn], current: Turn, added: str, later: bool) -> list[agy.Piece]:
+def _agy_message(
+    history: Sequence[Turn], current: Turn, added: str, later: bool
+) -> list[agy.Piece]:
     """The turn as agy reads it: as it is, or after the earlier turns and the added instruction it must go with."""
     if not history and not added:
         return _agy_pieces(current)
     if history:
-        lead = f"{AGY_LATER if later else AGY_EARLIER}{AGY_ANSWER}\n" + (f"{AGY_ADDED}。\n" if added else "")
+        lead = f"{AGY_LATER if later else AGY_EARLIER}{AGY_ANSWER}\n" + (
+            f"{AGY_ADDED}。\n" if added else ""
+        )
     else:
         lead = f"{AGY_ADDED}；{AGY_ANSWER}\n"
     out: list[agy.Piece] = [lead, "\n"]
@@ -317,17 +462,31 @@ def _agy_message(history: Sequence[Turn], current: Turn, added: str, later: bool
         out.append("<history>\n")
         for n, turn in enumerate(history):
             if turn["role"] == "user":
-                out += [f'<turn index="{n // 2 + 1}">\n<user>\n', *_agy_pieces(turn), "\n</user>\n"]
+                out += [
+                    f'<turn index="{n // 2 + 1}">\n<user>\n',
+                    *_agy_pieces(turn),
+                    "\n</user>\n",
+                ]
             else:
-                thinking = f"<thinking>\n{thought}\n</thinking>\n" if (thought := turn.get("thinking")) else ""
-                out.append(f"<your_response>\n{thinking}{turn['text']}\n</your_response>\n</turn>\n")
+                thinking = (
+                    f"<thinking>\n{thought}\n</thinking>\n"
+                    if (thought := turn.get("thinking"))
+                    else ""
+                )
+                out.append(
+                    f"<your_response>\n{thinking}{turn['text']}\n</your_response>\n</turn>\n"
+                )
         out.append("</history>\n\n")
     if added:
-        out.append(f"<additional_instructions>\n{added}\n</additional_instructions>\n\n")
+        out.append(
+            f"<additional_instructions>\n{added}\n</additional_instructions>\n\n"
+        )
     return [*out, "<current_turn>\n", *_agy_pieces(current), "\n</current_turn>"]
 
 
-def agy_request(entry: Entry, conv: Conversation, search: bool, schema: Body | None) -> agy.Request:
+def agy_request(
+    entry: Entry, conv: Conversation, search: bool, schema: Body | None
+) -> agy.Request:
     """The last user turn for agy. It goes on in the conversation of the endpoint's latest answer, with the turns after
     that answer, and the instructions they add, as text before it; with no such answer, a new conversation takes every
     instruction as its own and all earlier turns as text. A conversation keeps the tools it was created with, so a new
@@ -336,66 +495,145 @@ def agy_request(entry: Entry, conv: Conversation, search: bool, schema: Body | N
     provider has cached of the old one."""
     searchable = entry.get("search", True)
     *earlier, current = conv.turns
-    answers = [i for i, t in enumerate(earlier) if t["role"] == "assistant" and _same_endpoint(t, entry) and t.get("raw")]
+    answers = [
+        i
+        for i, t in enumerate(earlier)
+        if t["role"] == "assistant" and _same_endpoint(t, entry) and t.get("raw")
+    ]
     if not answers:
-        return agy.Request(None, _instructions(conv), agy.tools(searchable, schema is not None), _agy_message(earlier, current, "", later=False), schema)
+        return agy.Request(
+            None,
+            _instructions(conv),
+            agy.tools(searchable, schema is not None),
+            _agy_message(earlier, current, "", later=False),
+            schema,
+        )
     held: dict[str, Any] = (earlier[answers[-1]].get("raw") or [{}])[0]
-    if missing := [tool for tool in agy.tools(search and searchable, schema is not None) if tool not in held["tools"]]:
-        raise RuntimeError(f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {held['conversation_id']} 创建时未启用上述工具；"
-                           "agy 对话的工具在创建时确定，请新建对话重新开始。")
-    later = earlier[answers[-1] + 1:]
-    added = "\n\n".join(s for t in [*later, current] if t["role"] == "user" and (s := t.get("system", "")))
-    return agy.Request(held["conversation_id"], "", tuple(held["tools"]), _agy_message(later, current, added, later=True), schema)
+    if missing := [
+        tool
+        for tool in agy.tools(search and searchable, schema is not None)
+        if tool not in held["tools"]
+    ]:
+        raise RuntimeError(
+            f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {held['conversation_id']} 创建时未启用上述工具；"
+            "agy 对话的工具在创建时确定，请新建对话重新开始。"
+        )
+    later = earlier[answers[-1] + 1 :]
+    added = "\n\n".join(
+        s
+        for t in [*later, current]
+        if t["role"] == "user" and (s := t.get("system", ""))
+    )
+    return agy.Request(
+        held["conversation_id"],
+        "",
+        tuple(held["tools"]),
+        _agy_message(later, current, added, later=True),
+        schema,
+    )
 
 
-def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool = True, continuing: Reply | None = None,
-         schema: Body | None = None) -> Body:
+def body(
+    entry: Entry,
+    conv: Conversation,
+    effort: str | None,
+    search: bool,
+    advance: bool = True,
+    continuing: Reply | None = None,
+    schema: Body | None = None,
+) -> Body:
     """The request for the conversation's last user turn. Search tools go with a turn that may search. Claude is offered
     them on every turn and turned off with tool_choice, since its earlier thinking blocks are bound to the tool list;
     the other APIs take the tools of each request afresh. advance False leaves the cache breakpoints where the earlier
     turns put them (the last turn of a run). continuing is a paused answer to go on with (Claude). schema, a JSON schema,
     constrains the answer."""
     model, protocol = entry["model"], entry["protocol"]
-    tools = search_tools(protocol) if protocol != "antigravity-cli" and entry.get("search", True) and (search or protocol == "anthropic") else None
+    tools = (
+        search_tools(protocol)
+        if protocol != "antigravity-cli"
+        and entry.get("search", True)
+        and (search or protocol == "anthropic")
+        else None
+    )
     off = tools is not None and not search
     match protocol:
         case "anthropic":
             messages = _anthropic_messages(entry, conv, advance)
             if continuing:
-                messages.append({"role": "assistant", "content": [dict(b) for b in continuing.raw]})
-            out: Body = {"model": model, "max_tokens": entry.get("max_tokens", ANTHROPIC_MAX_OUTPUT), "stream": True, "messages": messages}
+                messages.append(
+                    {"role": "assistant", "content": [dict(b) for b in continuing.raw]}
+                )
+            out: Body = {
+                "model": model,
+                "max_tokens": entry.get("max_tokens", ANTHROPIC_MAX_OUTPUT),
+                "stream": True,
+                "messages": messages,
+            }
             if conv.system:
                 out["system"] = conv.system
             if effort:
                 # The summarized thinking is what another endpoint is shown of this turn.
-                out |= {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": effort}}
+                out |= {
+                    "thinking": {"type": "adaptive", "display": "summarized"},
+                    "output_config": {"effort": effort},
+                }
             if off:
                 out["tool_choice"] = {"type": "none"}
             if schema:
-                out["output_config"] = out.get("output_config", {}) | {"format": {"type": "json_schema", "schema": schema}}
+                out["output_config"] = out.get("output_config", {}) | {
+                    "format": {"type": "json_schema", "schema": schema}
+                }
         case "openai-responses":
-            out = {"model": model, "input": _responses_input(conv, entry), "stream": True, "store": False, "include": ["reasoning.encrypted_content"],
-                   "reasoning": {"summary": "auto"} | ({"effort": effort} if effort else {})}
+            out = {
+                "model": model,
+                "input": _responses_input(conv, entry),
+                "stream": True,
+                "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"summary": "auto"}
+                | ({"effort": effort} if effort else {}),
+            }
             if instructions := _instructions(conv):
                 out["instructions"] = instructions
             if "max_tokens" in entry:
                 out["max_output_tokens"] = entry["max_tokens"]
             if schema:
-                out["text"] = {"format": {"type": "json_schema", "name": "reply", "schema": schema, "strict": True}}
+                out["text"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "reply",
+                        "schema": schema,
+                        "strict": True,
+                    }
+                }
         case "gemini-interactions":
             previous, steps = _interactions_input(conv, entry)
-            generation: Body = {"max_output_tokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT), "thinking_summaries": "auto"}
+            generation: Body = {
+                "max_output_tokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT),
+                "thinking_summaries": "auto",
+            }
             if effort:
                 generation["thinking_level"] = effort
             # Background interactions must be stored. Google does not carry the system instruction, the tools or the
             # generation settings over from the previous interaction.
-            out = {"model": model, "input": steps, "store": True, "background": True, "stream": True, "generation_config": generation}
+            out = {
+                "model": model,
+                "input": steps,
+                "store": True,
+                "background": True,
+                "stream": True,
+                "generation_config": generation,
+            }
             if instructions := _instructions(conv):
                 out["system_instruction"] = instructions
             if previous:
                 out["previous_interaction_id"] = previous
             if schema:
-                out["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
+                out["response_format"] = {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                }
         case "antigravity-cli":
             raise ValueError("agy 的轮次由 agy_request 构造")
     if tools:
@@ -408,7 +646,11 @@ def mismatch(value: Any, schema: Body, where: str = "$") -> str | None:
     additionalProperties false, items and anyOf. None when it conforms."""
     if "anyOf" in schema:
         options = [mismatch(value, option, where) for option in schema["anyOf"]]
-        return None if None in options else f"{where} 不符合 anyOf 的任何一项（{'；'.join(o for o in options if o)}）"
+        return (
+            None
+            if None in options
+            else f"{where} 不符合 anyOf 的任何一项（{'；'.join(o for o in options if o)}）"
+        )
     kinds = schema.get("type", [])
     if isinstance(kinds, str):
         kinds = [kinds]
@@ -418,13 +660,32 @@ def mismatch(value: Any, schema: Body, where: str = "$") -> str | None:
         case dict():
             fields = cast(dict[str, Any], value)
             properties: dict[str, Body] = schema.get("properties", {})
-            if missing := [name for name in schema.get("required", []) if name not in fields]:
+            if missing := [
+                name for name in schema.get("required", []) if name not in fields
+            ]:
                 return f"{where} 缺少字段 {'、'.join(missing)}"
-            if schema.get("additionalProperties") is False and (extra := [name for name in fields if name not in properties]):
+            if schema.get("additionalProperties") is False and (
+                extra := [name for name in fields if name not in properties]
+            ):
                 return f"{where} 多出字段 {'、'.join(extra)}"
-            return next((m for name, item in fields.items() if name in properties and (m := mismatch(item, properties[name], f"{where}.{name}"))), None)
+            return next(
+                (
+                    m
+                    for name, item in fields.items()
+                    if name in properties
+                    and (m := mismatch(item, properties[name], f"{where}.{name}"))
+                ),
+                None,
+            )
         case list() if "items" in schema:
-            return next((m for i, item in enumerate(cast(list[Any], value)) if (m := mismatch(item, schema["items"], f"{where}[{i}]"))), None)
+            return next(
+                (
+                    m
+                    for i, item in enumerate(cast(list[Any], value))
+                    if (m := mismatch(item, schema["items"], f"{where}[{i}]"))
+                ),
+                None,
+            )
         case _:
             return None
 
@@ -449,29 +710,50 @@ def _is(value: Any, kind: str) -> bool:
 
 def _conforming(reply: Reply, schema: Body) -> None:
     """Raises when an answer asked for in a schema is not JSON or departs from the schema; an endpoint that enforces the
-    schema does not give such an answer, so the error names the cause and is not sent again."""
+    schema does not give such an answer, so the error names the cause and is not sent again.
+    """
     try:
         problem = mismatch(json.loads(reply.text), schema)
         failure = f"回答不符合请求中的 JSON schema：{problem}" if problem else ""
     except json.JSONDecodeError as e:
         failure = f"回答不是合法的 JSON（第 {e.pos} 个字符处：{e.msg}）"
     if failure:
-        raise RuntimeError(f"{failure}。接口可能未执行 schema；回答开头：{reply.text[:200]!r}")
+        raise RuntimeError(
+            f"{failure}。接口可能未执行 schema；回答开头：{reply.text[:200]!r}"
+        )
 
 
-def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True, schema: Body | None = None,
-         on_start: Callable[[str], None] | None = None, on_retry: Callable[[int, Exception], None] | None = None) -> Reply:
+def send(
+    entry: Entry,
+    conv: Conversation,
+    effort: str | None,
+    search: bool = False,
+    advance: bool = True,
+    schema: Body | None = None,
+    on_start: Callable[[str], None] | None = None,
+    on_retry: Callable[[int, Exception], None] | None = None,
+) -> Reply:
     """Answers the conversation's last user turn, in JSON that conforms to schema when one is given. Failures a later
     attempt can get past are sent again after BACKOFF; a paused search turn is continued. Once per call, an interaction
     Google no longer keeps or a conversation agy no longer has, or a part of an earlier turn the endpoint cannot verify,
-    sends the turns concerned as text, as the conversation sends them from then on. The answer is not added to the conversation: answered() does that."""
+    sends the turns concerned as text, as the conversation sends them from then on. The answer is not added to the conversation: answered() does that.
+    """
     reply: Reply | None = None
     rebuilt = False
     for _ in range(PAUSES + 1):
         attempt = 0
         while True:
             try:
-                part_reply = _attempt(entry, conv, effort, search, advance, reply if reply and reply.paused else None, schema, on_start)
+                part_reply = _attempt(
+                    entry,
+                    conv,
+                    effort,
+                    search,
+                    advance,
+                    reply if reply and reply.paused else None,
+                    schema,
+                    on_start,
+                )
                 break
             except streams.Gone as e:
                 if rebuilt:
@@ -500,23 +782,37 @@ def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = Fa
     return reply
 
 
-def _attempt(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool, continuing: Reply | None, schema: Body | None,
-             on_start: Callable[[str], None] | None) -> Reply:
+def _attempt(
+    entry: Entry,
+    conv: Conversation,
+    effort: str | None,
+    search: bool,
+    advance: bool,
+    continuing: Reply | None,
+    schema: Body | None,
+    on_start: Callable[[str], None] | None,
+) -> Reply:
     if entry["protocol"] == "antigravity-cli":
-        return agy.run(entry, agy_request(entry, conv, search, schema), effort, on_start)
-    return streams.stream(entry, body(entry, conv, effort, search, advance, continuing, schema), on_start)
+        return agy.run(
+            entry, agy_request(entry, conv, search, schema), effort, on_start
+        )
+    return streams.stream(
+        entry, body(entry, conv, effort, search, advance, continuing, schema), on_start
+    )
 
 
 def _has_claude_signature(turn: Turn, entry: Entry) -> bool:
     return _same_endpoint(turn, entry) and any(
-        (b.get("type") == "thinking" and b.get("signature")) or b.get("type") == "redacted_thinking"
+        (b.get("type") == "thinking" and b.get("signature"))
+        or b.get("type") == "redacted_thinking"
         for b in (turn.get("raw") or [])
     )
 
 
 def _has_claude_thinking(turn: Turn) -> bool:
     return not turn.get("drop_thinking") and (
-        bool(turn.get("thinking")) or any(b.get("type") == "thinking" for b in (turn.get("raw") or []))
+        bool(turn.get("thinking"))
+        or any(b.get("type") == "thinking" for b in (turn.get("raw") or []))
     )
 
 
@@ -526,13 +822,22 @@ def _send_as_text(conv: Conversation, entry: Entry, where: int | str | None) -> 
     every answer when a mid-conversation system message shifts message indices): first by stripping signatures into
     unsigned thinking blocks, and if the endpoint rejects unsigned thinking blocks as well, by dropping the thinking
     blocks. A Responses item is verified on its own, so only the answer holding it goes as text. where None on Gemini
-    rebuilds the whole conversation without previous_interaction_id, and on agy in a new conversation."""
+    rebuilds the whole conversation without previous_interaction_id, and on agy in a new conversation.
+    """
     if entry["protocol"] == "anthropic":
         in_scope = [
-            i for i, t in enumerate(conv.turns)
-            if t["role"] == "assistant" and (not isinstance(where, int) or any(u.get("system") for u in conv.turns) or i >= where)
+            i
+            for i, t in enumerate(conv.turns)
+            if t["role"] == "assistant"
+            and (
+                not isinstance(where, int)
+                or any(u.get("system") for u in conv.turns)
+                or i >= where
+            )
         ]
-        if signed := [i for i in in_scope if _has_claude_signature(conv.turns[i], entry)]:
+        if signed := [
+            i for i in in_scope if _has_claude_signature(conv.turns[i], entry)
+        ]:
             for i in signed:
                 conv.turns[i]["as_text"] = True
             return True
@@ -542,10 +847,20 @@ def _send_as_text(conv: Conversation, entry: Entry, where: int | str | None) -> 
                 conv.turns[i]["drop_thinking"] = True
             return True
         return False
-    answers = [i for i, t in enumerate(conv.turns) if t["role"] == "assistant" and _same_endpoint(t, entry)]
+    answers = [
+        i
+        for i, t in enumerate(conv.turns)
+        if t["role"] == "assistant" and _same_endpoint(t, entry)
+    ]
     match where:
         case str():
-            marked = [i for i in answers if any(item.get("id") == where for item in conv.turns[i].get("raw") or [])]
+            marked = [
+                i
+                for i in answers
+                if any(
+                    item.get("id") == where for item in conv.turns[i].get("raw") or []
+                )
+            ]
         case _:
             marked = answers
     for i in marked:
@@ -556,15 +871,32 @@ def _send_as_text(conv: Conversation, entry: Entry, where: int | str | None) -> 
 def _joined(first: Reply, rest: Reply) -> Reply:
     """A paused Claude turn and its continuation as one answer."""
     offset = len(first.text)
-    citations = first.citations + tuple(Citation(c.end + offset, c.url, c.title) for c in rest.citations)
+    citations = first.citations + tuple(
+        Citation(c.end + offset, c.url, c.title) for c in rest.citations
+    )
     usage = {"iterations": [first.usage, rest.usage]}
     thinking = "\n\n".join(t for t in (first.thinking, rest.thinking) if t)
-    return Reply(first.text + rest.text, usage, rest.refusal, None, first.searches + rest.searches, citations, first.raw + rest.raw, rest.paused, thinking)
+    return Reply(
+        first.text + rest.text,
+        usage,
+        rest.refusal,
+        None,
+        first.searches + rest.searches,
+        citations,
+        first.raw + rest.raw,
+        rest.paused,
+        thinking,
+    )
 
 
 def answered(conv: Conversation, entry: Entry, reply: Reply) -> Turn:
     """Adds the answer to the conversation, with what it takes to hand its output back next time."""
-    turn: Turn = {"role": "assistant", "text": reply.text, "origin": origin(entry), "usage": [reply.usage]}
+    turn: Turn = {
+        "role": "assistant",
+        "text": reply.text,
+        "origin": origin(entry),
+        "usage": [reply.usage],
+    }
     if reply.thinking:
         turn["thinking"] = reply.thinking
     if reply.raw:

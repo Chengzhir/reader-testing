@@ -14,153 +14,393 @@ from models import Conversation, Turn
 from streams import Reply
 
 BASE = "http://x/v1"
-PROTOCOLS: tuple[ApiProtocol, ...] = ("openai-responses", "gemini-interactions", "anthropic")
+PROTOCOLS: tuple[ApiProtocol, ...] = (
+    "openai-responses",
+    "gemini-interactions",
+    "anthropic",
+)
 
 
-def entry(protocol: WireProtocol, base_url: str = BASE, model: str = "m", **extra: Any) -> Entry:
-    return cast(Entry, {"protocol": protocol, "base_url": base_url, "model": model, "api_key": "k", **extra})
+def entry(
+    protocol: WireProtocol, base_url: str = BASE, model: str = "m", **extra: Any
+) -> Entry:
+    return cast(
+        Entry,
+        {
+            "protocol": protocol,
+            "base_url": base_url,
+            "model": model,
+            "api_key": "k",
+            **extra,
+        },
+    )
 
 
 def user(text: str, system: str = "") -> Turn:
     return models.user_turn([(text, False)], system)
 
 
-def answer(protocol: WireProtocol, text: str, base_url: str = BASE, model: str = "m", **extra: Any) -> Turn:
-    return cast(Turn, {"role": "assistant", "text": text, "origin": {"protocol": protocol, "base_url": base_url, "model": model}, **extra})
+def answer(
+    protocol: WireProtocol,
+    text: str,
+    base_url: str = BASE,
+    model: str = "m",
+    **extra: Any,
+) -> Turn:
+    return cast(
+        Turn,
+        {
+            "role": "assistant",
+            "text": text,
+            "origin": {"protocol": protocol, "base_url": base_url, "model": model},
+            **extra,
+        },
+    )
 
 
-SIGNED = [{"type": "thinking", "thinking": "想", "signature": "SIG"}, {"type": "text", "text": "答"}]
+SIGNED = [
+    {"type": "thinking", "thinking": "想", "signature": "SIG"},
+    {"type": "text", "text": "答"},
+]
 
 
 class ReplayTest(unittest.TestCase):
-    def test_claude_gets_its_endpoint_s_output_back_and_other_endpoints_thinking_as_unsigned_thinking_blocks(self) -> None:
-        unsigned = [{"type": "thinking", "thinking": "旧想"}, {"type": "text", "text": "无签名"}]
-        conv = Conversation("规则", [user("q1"), answer("anthropic", "答", model="m1", raw=SIGNED), user("q2"),
-                                       answer("openai-responses", "外答", base_url="http://y/v1", thinking="外想"), user("q3"),
-                                       answer("anthropic", "无签名", raw=unsigned, thinking="旧想"), user("q4", system="追加")])
+    def test_claude_gets_its_endpoint_s_output_back_and_other_endpoints_thinking_as_unsigned_thinking_blocks(
+        self,
+    ) -> None:
+        unsigned = [
+            {"type": "thinking", "thinking": "旧想"},
+            {"type": "text", "text": "无签名"},
+        ]
+        conv = Conversation(
+            "规则",
+            [
+                user("q1"),
+                answer("anthropic", "答", model="m1", raw=SIGNED),
+                user("q2"),
+                answer(
+                    "openai-responses", "外答", base_url="http://y/v1", thinking="外想"
+                ),
+                user("q3"),
+                answer("anthropic", "无签名", raw=unsigned, thinking="旧想"),
+                user("q4", system="追加"),
+            ],
+        )
         body = models.body(entry("anthropic", model="m2"), conv, "high", search=False)
         messages = body["messages"]
         self.assertEqual(messages[1]["content"], SIGNED)
-        self.assertEqual(messages[3]["content"], [{"type": "thinking", "thinking": "外想"}, {"type": "text", "text": "外答"}])
+        self.assertEqual(
+            messages[3]["content"],
+            [
+                {"type": "thinking", "thinking": "外想"},
+                {"type": "text", "text": "外答"},
+            ],
+        )
         self.assertEqual(messages[5]["content"], unsigned)
         # An instruction added later follows its user turn, so the prefix before it stays as it was.
-        self.assertEqual((messages[-2]["role"], messages[-1]), ("user", {"role": "system", "content": "追加"}))
-        self.assertEqual((body["system"], body["thinking"]), ("规则", {"type": "adaptive", "display": "summarized"}))
+        self.assertEqual(
+            (messages[-2]["role"], messages[-1]),
+            ("user", {"role": "system", "content": "追加"}),
+        )
+        self.assertEqual(
+            (body["system"], body["thinking"]),
+            ("规则", {"type": "adaptive", "display": "summarized"}),
+        )
 
-    def test_gpt_gets_every_output_item_of_its_endpoint_back_and_one_instruction(self) -> None:
-        items = [{"type": "reasoning", "id": "rs_1", "encrypted_content": "E"}, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "答"}]}]
-        conv = Conversation("规则", [user("q1"), answer("openai-responses", "答", model="old", raw=items), user("q2"),
-                                       answer("anthropic", "克答", thinking="克想"), user("q3", system="追加")])
+    def test_gpt_gets_every_output_item_of_its_endpoint_back_and_one_instruction(
+        self,
+    ) -> None:
+        items = [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "E"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "答"}],
+            },
+        ]
+        conv = Conversation(
+            "规则",
+            [
+                user("q1"),
+                answer("openai-responses", "答", model="old", raw=items),
+                user("q2"),
+                answer("anthropic", "克答", thinking="克想"),
+                user("q3", system="追加"),
+            ],
+        )
         body = models.body(entry("openai-responses"), conv, None, search=True)
         self.assertEqual(body["input"][1:3], items)
-        self.assertEqual(body["input"][4]["content"], [{"type": "output_text", "text": "<thinking>\n克想\n</thinking>\n\n克答"}])
-        self.assertEqual((body["instructions"], body["reasoning"]), ("规则\n\n追加", {"summary": "auto"}))
+        self.assertEqual(
+            body["input"][4]["content"],
+            [{"type": "output_text", "text": "<thinking>\n克想\n</thinking>\n\n克答"}],
+        )
+        self.assertEqual(
+            (body["instructions"], body["reasoning"]),
+            ("规则\n\n追加", {"summary": "auto"}),
+        )
 
-    def test_gemini_goes_on_from_its_endpoint_s_latest_interaction_with_later_turns_as_steps(self) -> None:
-        conv = Conversation("规则", [user("q1"), answer("gemini-interactions", "g1", interaction_id="i1"), user("q2"),
-                                       answer("anthropic", "c2", thinking="c想"), user("q3", system="追加")])
-        body = models.body(entry("gemini-interactions", model="argon"), conv, "high", search=True)
+    def test_gemini_goes_on_from_its_endpoint_s_latest_interaction_with_later_turns_as_steps(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "规则",
+            [
+                user("q1"),
+                answer("gemini-interactions", "g1", interaction_id="i1"),
+                user("q2"),
+                answer("anthropic", "c2", thinking="c想"),
+                user("q3", system="追加"),
+            ],
+        )
+        body = models.body(
+            entry("gemini-interactions", model="argon"), conv, "high", search=True
+        )
         self.assertEqual(body["previous_interaction_id"], "i1")
-        self.assertEqual([s["type"] for s in body["input"]], ["user_input", "thought", "model_output", "user_input"])
-        self.assertEqual(body["input"][1], {"type": "thought", "summary": [{"type": "text", "text": "c想"}]})
-        self.assertEqual((body["system_instruction"], body["tools"]), ("规则\n\n追加", [{"type": "google_search"}, {"type": "url_context"}]))
+        self.assertEqual(
+            [s["type"] for s in body["input"]],
+            ["user_input", "thought", "model_output", "user_input"],
+        )
+        self.assertEqual(
+            body["input"][1],
+            {"type": "thought", "summary": [{"type": "text", "text": "c想"}]},
+        )
+        self.assertEqual(
+            (body["system_instruction"], body["tools"]),
+            ("规则\n\n追加", [{"type": "google_search"}, {"type": "url_context"}]),
+        )
 
-    def test_search_tools_go_with_a_searching_turn_and_claude_keeps_them_with_search_turned_off(self) -> None:
+    def test_search_tools_go_with_a_searching_turn_and_claude_keeps_them_with_search_turned_off(
+        self,
+    ) -> None:
         conv = Conversation("", [user("q")])
-        claude_on, claude_off = (models.body(entry("anthropic"), conv, None, search=s) for s in (True, False))
-        self.assertEqual((claude_on["tools"], claude_off["tool_choice"]), (claude_off["tools"], {"type": "none"}))
+        claude_on, claude_off = (
+            models.body(entry("anthropic"), conv, None, search=s) for s in (True, False)
+        )
+        self.assertEqual(
+            (claude_on["tools"], claude_off["tool_choice"]),
+            (claude_off["tools"], {"type": "none"}),
+        )
         for protocol in ("openai-responses", "gemini-interactions"):
-            on, off = (models.body(entry(protocol), conv, None, search=s) for s in (True, False))
+            on, off = (
+                models.body(entry(protocol), conv, None, search=s)
+                for s in (True, False)
+            )
             self.assertEqual(on["tools"], models.search_tools(protocol))
-            self.assertFalse({"tools", "tool_choice"} & set(off) or "tool_choice" in off.get("generation_config", {}))
-        self.assertNotIn("tools", models.body(entry("anthropic", search=False), conv, None, search=True))
-        self.assertNotIn("thinking", models.body(entry("anthropic"), conv, None, search=False))
+            self.assertFalse(
+                {"tools", "tool_choice"} & set(off)
+                or "tool_choice" in off.get("generation_config", {})
+            )
+        self.assertNotIn(
+            "tools",
+            models.body(entry("anthropic", search=False), conv, None, search=True),
+        )
+        self.assertNotIn(
+            "thinking", models.body(entry("anthropic"), conv, None, search=False)
+        )
 
     def test_a_schema_goes_where_each_api_takes_it(self) -> None:
         conv, schema = Conversation("", [user("q")]), {"type": "object"}
-        claude = models.body(entry("anthropic"), conv, "high", search=False, schema=schema)
-        gpt = models.body(entry("openai-responses"), conv, None, search=False, schema=schema)
-        gemini = models.body(entry("gemini-interactions"), conv, None, search=False, schema=schema)
-        self.assertEqual(claude["output_config"], {"effort": "high", "format": {"type": "json_schema", "schema": schema}})
-        self.assertEqual(gpt["text"], {"format": {"type": "json_schema", "name": "reply", "schema": schema, "strict": True}})
-        self.assertEqual(gemini["response_format"], {"type": "text", "mime_type": "application/json", "schema": schema})
+        claude = models.body(
+            entry("anthropic"), conv, "high", search=False, schema=schema
+        )
+        gpt = models.body(
+            entry("openai-responses"), conv, None, search=False, schema=schema
+        )
+        gemini = models.body(
+            entry("gemini-interactions"), conv, None, search=False, schema=schema
+        )
+        self.assertEqual(
+            claude["output_config"],
+            {"effort": "high", "format": {"type": "json_schema", "schema": schema}},
+        )
+        self.assertEqual(
+            gpt["text"],
+            {
+                "format": {
+                    "type": "json_schema",
+                    "name": "reply",
+                    "schema": schema,
+                    "strict": True,
+                }
+            },
+        )
+        self.assertEqual(
+            gemini["response_format"],
+            {"type": "text", "mime_type": "application/json", "schema": schema},
+        )
 
 
 class SchemaTest(unittest.TestCase):
-    SCHEMA: dict[str, Any] = {"type": "object", "properties": {"n": {"type": "integer"}, "r": {"type": ["string", "null"]},
-                                                                "v": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "boolean"}]}},
-                              "required": ["n", "r", "v"], "additionalProperties": False}
+    SCHEMA: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "n": {"type": "integer"},
+            "r": {"type": ["string", "null"]},
+            "v": {
+                "anyOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "boolean"},
+                ]
+            },
+        },
+        "required": ["n", "r", "v"],
+        "additionalProperties": False,
+    }
 
-    def test_a_value_is_checked_for_type_required_and_extra_properties_items_and_any_of(self) -> None:
+    def test_a_value_is_checked_for_type_required_and_extra_properties_items_and_any_of(
+        self,
+    ) -> None:
         self.assertIsNone(models.mismatch({"n": 1, "r": None, "v": ["a"]}, self.SCHEMA))
-        for wrong in ({"n": True, "r": None, "v": True}, {"n": 1, "v": True}, {"n": 1, "r": "", "v": True, "x": 0}, {"n": 1, "r": "", "v": [1]}):
+        for wrong in (
+            {"n": True, "r": None, "v": True},
+            {"n": 1, "v": True},
+            {"n": 1, "r": "", "v": True, "x": 0},
+            {"n": 1, "r": "", "v": [1]},
+        ):
             self.assertIsNotNone(models.mismatch(wrong, self.SCHEMA), wrong)
 
-    def test_an_answer_departing_from_the_schema_is_an_error_and_a_refusal_is_not_checked(self) -> None:
+    def test_an_answer_departing_from_the_schema_is_an_error_and_a_refusal_is_not_checked(
+        self,
+    ) -> None:
         conv = Conversation("", [user("q")])
-        for text, error in (('{"n": 1, "r": null, "v": false}', False), ('{"n": "1"}', True), ("先说两句：{}", True)):
+        for text, error in (
+            ('{"n": 1, "r": null, "v": false}', False),
+            ('{"n": "1"}', True),
+            ("先说两句：{}", True),
+        ):
             with mock.patch.object(streams, "stream", return_value=Reply(text, {})):
                 if error:
                     with self.assertRaisesRegex(RuntimeError, "schema"):
                         models.send(entry("anthropic"), conv, None, schema=self.SCHEMA)
                 else:
-                    self.assertEqual(models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).text, text)
-        with mock.patch.object(streams, "stream", return_value=Reply("", {}, refusal="cyber")):
-            self.assertEqual(models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal, "cyber")
+                    self.assertEqual(
+                        models.send(
+                            entry("anthropic"), conv, None, schema=self.SCHEMA
+                        ).text,
+                        text,
+                    )
+        with mock.patch.object(
+            streams, "stream", return_value=Reply("", {}, refusal="cyber")
+        ):
+            self.assertEqual(
+                models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal,
+                "cyber",
+            )
 
 
 class AgyTest(unittest.TestCase):
     AGY = cast(Entry, {"protocol": "antigravity-cli", "model": "gemini-4-neon"})
 
     def held(self, conversation: str, tools: tuple[str, ...]) -> Turn:
-        return answer("antigravity-cli", "甲答", base_url="", raw=[{"conversation_id": conversation, "tools": list(tools)}])
+        return answer(
+            "antigravity-cli",
+            "甲答",
+            base_url="",
+            raw=[{"conversation_id": conversation, "tools": list(tools)}],
+        )
 
     @staticmethod
     def text(request: agy.Request) -> str:
         return "".join(p for p in request.pieces if isinstance(p, str))
 
-    def test_a_turn_goes_on_in_the_latest_conversation_with_later_turns_and_added_instructions_as_text(self) -> None:
-        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2"), answer("anthropic", "克答", thinking="克想"),
-                                     user("q3", system="追加")])
+    def test_a_turn_goes_on_in_the_latest_conversation_with_later_turns_and_added_instructions_as_text(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "规则",
+            [
+                user("q1"),
+                self.held("c1", agy.tools(True, False)),
+                user("q2"),
+                answer("anthropic", "克答", thinking="克想"),
+                user("q3", system="追加"),
+            ],
+        )
         request = models.agy_request(self.AGY, conv, search=False, schema=None)
         text = self.text(request)
-        self.assertEqual((request.conversation, request.instruction, request.tools), ("c1", "", agy.tools(True, False)))
-        self.assertTrue(text.startswith(f"{models.AGY_LATER}{models.AGY_ANSWER}\n{models.AGY_ADDED}。\n"))
-        self.assertIn('<turn index="1">\n<user>\nq2\n</user>\n<your_response>\n<thinking>\n克想\n</thinking>\n克答\n</your_response>\n</turn>', text)
-        self.assertIn("<additional_instructions>\n追加\n</additional_instructions>", text)
+        self.assertEqual(
+            (request.conversation, request.instruction, request.tools),
+            ("c1", "", agy.tools(True, False)),
+        )
+        self.assertTrue(
+            text.startswith(
+                f"{models.AGY_LATER}{models.AGY_ANSWER}\n{models.AGY_ADDED}。\n"
+            )
+        )
+        self.assertIn(
+            '<turn index="1">\n<user>\nq2\n</user>\n<your_response>\n<thinking>\n克想\n</thinking>\n克答\n</your_response>\n</turn>',
+            text,
+        )
+        self.assertIn(
+            "<additional_instructions>\n追加\n</additional_instructions>", text
+        )
         self.assertTrue(text.endswith("<current_turn>\nq3\n</current_turn>"))
 
-    def test_a_new_conversation_takes_every_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(self) -> None:
-        conv = Conversation("规则", [user("q1", system="追加"), answer("anthropic", "克答"), user("q2")])
-        request = models.agy_request(self.AGY, conv, search=False, schema={"type": "object"})
-        self.assertEqual((request.conversation, request.instruction, request.tools), (None, "规则\n\n追加", ("view_file", "search_web", "finish")))
+    def test_a_new_conversation_takes_every_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "规则", [user("q1", system="追加"), answer("anthropic", "克答"), user("q2")]
+        )
+        request = models.agy_request(
+            self.AGY, conv, search=False, schema={"type": "object"}
+        )
+        self.assertEqual(
+            (request.conversation, request.instruction, request.tools),
+            (None, "规则\n\n追加", ("view_file", "search_web", "finish")),
+        )
         self.assertTrue(self.text(request).startswith(models.AGY_EARLIER))
-        self.assertIn("<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>", self.text(request))
-        self.assertEqual(models.agy_request(self.AGY, Conversation("规则", [user("q")]), False, None).pieces, ["q"])
+        self.assertIn(
+            "<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>",
+            self.text(request),
+        )
+        self.assertEqual(
+            models.agy_request(
+                self.AGY, Conversation("规则", [user("q")]), False, None
+            ).pieces,
+            ["q"],
+        )
 
     def test_a_turn_needing_a_tool_its_conversation_lacks_is_an_error(self) -> None:
-        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2")])
+        conv = Conversation(
+            "规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2")]
+        )
         with self.assertRaisesRegex(RuntimeError, "finish"):
             models.agy_request(self.AGY, conv, search=True, schema={"type": "object"})
-        reader = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, True)), user("q2")])
-        self.assertEqual(models.agy_request(self.AGY, reader, search=True, schema=None).conversation, "c1")
+        reader = Conversation(
+            "规则", [user("q1"), self.held("c1", agy.tools(True, True)), user("q2")]
+        )
+        self.assertEqual(
+            models.agy_request(self.AGY, reader, search=True, schema=None).conversation,
+            "c1",
+        )
 
     def test_a_conversation_agy_no_longer_has_is_sent_again_as_text(self) -> None:
-        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(False, False)), user("q2")])
+        conv = Conversation(
+            "规则", [user("q1"), self.held("c1", agy.tools(False, False)), user("q2")]
+        )
         requests: list[agy.Request] = []
 
-        def fake(entry: Entry, request: agy.Request, effort: str | None, on_start: Any = None) -> Reply:
+        def fake(
+            entry: Entry, request: agy.Request, effort: str | None, on_start: Any = None
+        ) -> Reply:
             requests.append(request)
             if request.conversation:
                 raise streams.Gone("gone")
             return Reply("答", {})
+
         with mock.patch.object(agy, "run", fake):
             self.assertEqual(models.send(self.AGY, conv, None).text, "答")
-        self.assertEqual(([r.conversation for r in requests], conv.turns[1].get("as_text")), (["c1", None], True))
+        self.assertEqual(
+            ([r.conversation for r in requests], conv.turns[1].get("as_text")),
+            (["c1", None], True),
+        )
 
 
 class AsTextTest(unittest.TestCase):
-    def send(self, conv: Conversation, target: Entry, *outcomes: Reply | Exception) -> tuple[Reply, list[dict[str, Any]]]:
+    def send(
+        self, conv: Conversation, target: Entry, *outcomes: Reply | Exception
+    ) -> tuple[Reply, list[dict[str, Any]]]:
         bodies: list[dict[str, Any]] = []
         queue = iter(outcomes)
 
@@ -174,52 +414,163 @@ class AsTextTest(unittest.TestCase):
         with mock.patch.object(streams, "stream", fake):
             return models.send(target, conv, None), bodies
 
-    def test_claude_strips_signatures_into_unsigned_thinking_blocks_and_drops_them_if_rejected_again(self) -> None:
-        conv = Conversation("", [user("q1"), answer("anthropic", "a1", raw=SIGNED, thinking="想"), user("q2"),
-                                 answer("anthropic", "a2", raw=SIGNED, thinking="想"), user("q3")])
-        reply, bodies = self.send(conv, entry("anthropic"), streams.Unverified("bad", 3), streams.Unverified("bad", 1),
-                                  streams.Unverified("bad", 1), Reply("ok", {}))
+    def test_claude_strips_signatures_into_unsigned_thinking_blocks_and_drops_them_if_rejected_again(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "",
+            [
+                user("q1"),
+                answer("anthropic", "a1", raw=SIGNED, thinking="想"),
+                user("q2"),
+                answer("anthropic", "a2", raw=SIGNED, thinking="想"),
+                user("q3"),
+            ],
+        )
+        reply, bodies = self.send(
+            conv,
+            entry("anthropic"),
+            streams.Unverified("bad", 3),
+            streams.Unverified("bad", 1),
+            streams.Unverified("bad", 1),
+            Reply("ok", {}),
+        )
         self.assertEqual((reply.text, len(bodies)), ("ok", 4))
         self.assertEqual(bodies[1]["messages"][1]["content"], SIGNED)
-        self.assertEqual(bodies[1]["messages"][3]["content"], [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a2"}])
-        self.assertEqual(bodies[2]["messages"][1]["content"], [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a1"}])
-        self.assertEqual(bodies[3]["messages"][1]["content"], [{"type": "text", "text": "a1"}])
-        self.assertEqual(bodies[3]["messages"][3]["content"], [{"type": "text", "text": "a2"}])
-        self.assertEqual([(t.get("as_text"), t.get("drop_thinking")) for t in conv.turns if t["role"] == "assistant"], [(True, True), (True, True)])
+        self.assertEqual(
+            bodies[1]["messages"][3]["content"],
+            [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a2"}],
+        )
+        self.assertEqual(
+            bodies[2]["messages"][1]["content"],
+            [{"type": "thinking", "thinking": "想"}, {"type": "text", "text": "a1"}],
+        )
+        self.assertEqual(
+            bodies[3]["messages"][1]["content"], [{"type": "text", "text": "a1"}]
+        )
+        self.assertEqual(
+            bodies[3]["messages"][3]["content"], [{"type": "text", "text": "a2"}]
+        )
+        self.assertEqual(
+            [
+                (t.get("as_text"), t.get("drop_thinking"))
+                for t in conv.turns
+                if t["role"] == "assistant"
+            ],
+            [(True, True), (True, True)],
+        )
         with self.assertRaises(RuntimeError):
             self.send(conv, entry("anthropic"), streams.Unverified("bad", 1))
 
     def test_with_an_added_instruction_every_claude_answer_goes_as_text(self) -> None:
-        conv = Conversation("", [user("q1"), answer("anthropic", "a1", raw=SIGNED), user("q2", system="追加"), answer("anthropic", "a2", raw=SIGNED), user("q3")])
-        self.send(conv, entry("anthropic"), streams.Unverified("bad", 3), Reply("ok", {}))
-        self.assertEqual([t.get("as_text") for t in conv.turns if t["role"] == "assistant"], [True, True])
+        conv = Conversation(
+            "",
+            [
+                user("q1"),
+                answer("anthropic", "a1", raw=SIGNED),
+                user("q2", system="追加"),
+                answer("anthropic", "a2", raw=SIGNED),
+                user("q3"),
+            ],
+        )
+        self.send(
+            conv, entry("anthropic"), streams.Unverified("bad", 3), Reply("ok", {})
+        )
+        self.assertEqual(
+            [t.get("as_text") for t in conv.turns if t["role"] == "assistant"],
+            [True, True],
+        )
 
     def test_gpt_sends_only_the_answer_holding_the_named_item_as_text(self) -> None:
         def items(n: int) -> list[dict[str, Any]]:
             return [{"type": "reasoning", "id": f"rs_{n}", "encrypted_content": "E"}]
-        conv = Conversation("", [user("q1"), answer("openai-responses", "a1", raw=items(1)), user("q2"), answer("openai-responses", "a2", raw=items(2)), user("q3")])
-        self.send(conv, entry("openai-responses"), streams.Unverified("bad", "rs_2"), Reply("ok", {}))
-        self.assertEqual([t.get("as_text") for t in conv.turns if t["role"] == "assistant"], [None, True])
 
-    def test_gemini_rebuilds_the_conversation_once_for_a_gone_interaction_or_an_unreadable_signature(self) -> None:
-        for error in (streams.Gone("404"), streams.Unverified("thought signature", None)):
-            conv = Conversation("", [user("q1"), answer("gemini-interactions", "g1", interaction_id="i1"), user("q2")])
-            _, bodies = self.send(conv, entry("gemini-interactions"), error, Reply("ok", {}))
-            self.assertEqual(("previous_interaction_id" in bodies[0], "previous_interaction_id" in bodies[1]), (True, False))
+        conv = Conversation(
+            "",
+            [
+                user("q1"),
+                answer("openai-responses", "a1", raw=items(1)),
+                user("q2"),
+                answer("openai-responses", "a2", raw=items(2)),
+                user("q3"),
+            ],
+        )
+        self.send(
+            conv,
+            entry("openai-responses"),
+            streams.Unverified("bad", "rs_2"),
+            Reply("ok", {}),
+        )
+        self.assertEqual(
+            [t.get("as_text") for t in conv.turns if t["role"] == "assistant"],
+            [None, True],
+        )
+
+    def test_gemini_rebuilds_the_conversation_once_for_a_gone_interaction_or_an_unreadable_signature(
+        self,
+    ) -> None:
+        for error in (
+            streams.Gone("404"),
+            streams.Unverified("thought signature", None),
+        ):
+            conv = Conversation(
+                "",
+                [
+                    user("q1"),
+                    answer("gemini-interactions", "g1", interaction_id="i1"),
+                    user("q2"),
+                ],
+            )
+            _, bodies = self.send(
+                conv, entry("gemini-interactions"), error, Reply("ok", {})
+            )
+            self.assertEqual(
+                (
+                    "previous_interaction_id" in bodies[0],
+                    "previous_interaction_id" in bodies[1],
+                ),
+                (True, False),
+            )
         with self.assertRaises(RuntimeError):
-            self.send(Conversation("", [user("q1"), answer("gemini-interactions", "g1", interaction_id="i1"), user("q2")]),
-                      entry("gemini-interactions"), streams.Gone("404"), streams.Gone("404"))
+            self.send(
+                Conversation(
+                    "",
+                    [
+                        user("q1"),
+                        answer("gemini-interactions", "g1", interaction_id="i1"),
+                        user("q2"),
+                    ],
+                ),
+                entry("gemini-interactions"),
+                streams.Gone("404"),
+                streams.Gone("404"),
+            )
 
 
 class PartTest(unittest.TestCase):
-    def test_a_file_of_utf8_text_goes_as_text_and_others_in_the_part_each_api_defines(self) -> None:
+    def test_a_file_of_utf8_text_goes_as_text_and_others_in_the_part_each_api_defines(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as d:
             note, image = Path(d, "n.md"), Path(d, "p.png")
             note.write_text("文字", encoding="utf-8")
             image.write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff")
-            kinds = {protocol: models.part(models.Media.of(image), protocol)["type"] for protocol in PROTOCOLS}
-            texts = {models.part(models.Media.of(note), protocol)["text"] for protocol in PROTOCOLS}
-        self.assertEqual(kinds, {"openai-responses": "input_image", "gemini-interactions": "image", "anthropic": "image"})
+            kinds = {
+                protocol: models.part(models.Media.of(image), protocol)["type"]
+                for protocol in PROTOCOLS
+            }
+            texts = {
+                models.part(models.Media.of(note), protocol)["text"]
+                for protocol in PROTOCOLS
+            }
+        self.assertEqual(
+            kinds,
+            {
+                "openai-responses": "input_image",
+                "gemini-interactions": "image",
+                "anthropic": "image",
+            },
+        )
         self.assertEqual(texts, {"文字"})
 
     def test_a_file_of_utf8_text_goes_as_text_whatever_its_extension(self) -> None:
@@ -228,7 +579,11 @@ class PartTest(unittest.TestCase):
             files = [Path(d, name) for name in ("c.diff", "s.ts")]
             for file in files:
                 file.write_text("+ 改动", encoding="utf-8")
-            texts = {models.part(models.Media.of(file), protocol)["text"] for file in files for protocol in PROTOCOLS}
+            texts = {
+                models.part(models.Media.of(file), protocol)["text"]
+                for file in files
+                for protocol in PROTOCOLS
+            }
         self.assertEqual(texts, {"+ 改动"})
 
 
