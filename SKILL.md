@@ -243,7 +243,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 ## 配置
 
-两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-carbon，加 `--model gemini-4-argon` 改用 argon：
+两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-neon，加 `--model gemini-4-carbon` 改用 carbon：
 
 | 字段 | 含义 |
 | --- | --- |
