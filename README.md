@@ -45,7 +45,7 @@ uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib
 再在 `scripts` 目录下用这个环境的 Python 运行回归测试（Windows 上把 `../.venv/bin/python` 换成 `..\.venv\Scripts\python`）：
 
 ```bash
-../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints test_models
+../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints test_models test_streams
 ```
 
 修改脚本后，在技能目录下运行 `uvx basedpyright` 或 `pyright` 执行类型检查，配置文件为 `pyproject.toml`。

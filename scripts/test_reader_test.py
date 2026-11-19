@@ -12,7 +12,8 @@ from unittest import mock
 import models
 import reader_test
 from endpoints import Entry
-from models import Conversation, Reply
+from models import Conversation
+from streams import Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]
 CLAUDE = cast(Entry, {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"})

@@ -11,7 +11,8 @@ from unittest import mock
 import consult
 import models
 from endpoints import Entry
-from models import Citation, Conversation, Reply, Turn
+from models import Conversation, Turn
+from streams import Citation, Reply
 
 GEMINI = {"protocol": "gemini-interactions", "base_url": "https://generativelanguage.googleapis.com/v1beta", "model": "carbon", "api_key": "k", "effort": "medium"}
 CLAUDE = {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"}

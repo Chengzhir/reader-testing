@@ -30,6 +30,7 @@ from typing import Any
 
 import endpoints
 import models
+import streams
 from endpoints import Entry
 from models import Conversation, Media, Segment
 
@@ -72,14 +73,14 @@ def _target(entry: Entry, url: str) -> str:
         return url
 
 
-def resolve(entry: Entry, citations: Iterable[models.Citation]) -> dict[str, str]:
+def resolve(entry: Entry, citations: Iterable[streams.Citation]) -> dict[str, str]:
     """Google's citation links are short-lived redirects; map each to the page it points at."""
     links = list(dict.fromkeys(c.url for c in citations if "/grounding-api-redirect/" in c.url))
     with ThreadPoolExecutor(max_workers=8) as pool:
         return dict(zip(links, pool.map(partial(_target, entry), links)))
 
 
-def with_sources(text: str, citations: Iterable[models.Citation], targets: dict[str, str]) -> str:
+def with_sources(text: str, citations: Iterable[streams.Citation], targets: dict[str, str]) -> str:
     """Marks [n] after each cited passage and lists the sources, numbered by first citation."""
     numbers: dict[str, int] = {}
     titles: dict[str, str] = {}
@@ -137,7 +138,7 @@ def main() -> None:
         # A long background generation can be looked up at Google by this id while the script waits.
         reply = models.send(entry, conv, effort, search=a.search, on_start=lambda created: print(f"[interaction {created}]", file=sys.stderr, flush=True),
                             on_retry=lambda n, e: print(f"[retry {n}: {e}]", file=sys.stderr, flush=True))
-    except (models.Retryable, RuntimeError) as e:
+    except (streams.Retryable, RuntimeError) as e:
         sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:
         sys.exit(f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"

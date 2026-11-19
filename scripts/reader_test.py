@@ -25,8 +25,10 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import endpoints
 import models
+import streams
 from endpoints import Entry
-from models import Conversation, Media, Segment, Usage
+from models import Conversation, Media, Segment
+from streams import Usage
 
 END, CLOSE = "。！？!?", "”’」』）)\"'"
 # A Markdown image on a line of its own: ![alt](path "title").
@@ -208,7 +210,7 @@ def ask(entry: Entry, conv: Conversation, segments: Sequence[Segment], effort: s
     while True:
         try:
             reply = models.send(entry, conv, effort, advance=advance, on_retry=retried)
-        except (models.Retryable, RuntimeError) as e:
+        except (streams.Retryable, RuntimeError) as e:
             raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
         usages.append(reply.usage)
         # A refusal is reported, not worked around: changing the request is the caller's decision.
