@@ -108,7 +108,7 @@ def main() -> None:
     commands = ap.add_subparsers(dest="command", required=True)
     ask = commands.add_parser("ask", help="发送一条消息：对话不存在时创建，存在时接着对话")
     ask.add_argument("--endpoint", help="配置文件 endpoints 里的接口名；新对话默认为 gemini，接着对话时默认沿用这个对话的接口")
-    ask.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-argon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型")
+    ask.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型")
     ask.add_argument("--config", help="配置文件路径")
     ask.add_argument("--effort", help="推理强度；不指定时取这个接口配置里的 effort；default 表示不传思考参数")
     ask.add_argument("--no-search", dest="search", action="store_false", help="这一轮不用联网搜索；配置里标为不支持搜索的接口本来就不用")

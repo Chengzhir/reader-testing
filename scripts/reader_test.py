@@ -506,7 +506,7 @@ def main() -> None:
                    "restatement 在读完以后单独一轮复述")
     r.add_argument("--endpoint", required=True, help="配置文件 endpoints 里的接口名")
     r.add_argument("--out", required=True, help="保存结果与读者对话的目录；里面已有这个模式与模型的结果时报错退出")
-    r.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-argon）；不指定时用配置里的 model")
+    r.add_argument("--model", help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时用配置里的 model")
     r.add_argument("--config", help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json")
     r.add_argument("--effort", help="覆盖配置里这个接口的推理强度；default 表示不传思考参数，由模型取默认值")
     r.add_argument("--notes-cap", type=int, default=5); r.add_argument("--lookback", type=int, default=2)
