@@ -281,13 +281,15 @@ def _interactions_steps(turn: Turn) -> list[Body]:
     return [*thought, {"type": "model_output", "content": [part(turn["text"], "gemini-interactions")]}]
 
 
-def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool = True, continuing: Reply | None = None) -> Body:
-    """The request for the conversation's last user turn. An endpoint that can search is offered the tool on every
-    turn, so the tools stay the same through the conversation; search False turns it off for this turn with tool_choice.
-    advance False leaves the cache breakpoints where the earlier turns put them (the last turn of a run). continuing is
-    a paused answer to go on with (Claude)."""
+def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool = True, continuing: Reply | None = None,
+         schema: Body | None = None) -> Body:
+    """The request for the conversation's last user turn. Search tools go with a turn that may search. Claude is offered
+    them on every turn and turned off with tool_choice, since its earlier thinking blocks are bound to the tool list;
+    the other APIs take the tools of each request afresh. advance False leaves the cache breakpoints where the earlier
+    turns put them (the last turn of a run). continuing is a paused answer to go on with (Claude). schema, a JSON schema,
+    constrains the answer."""
     model, protocol = entry["model"], entry["protocol"]
-    tools = search_tools(protocol) if entry.get("search", True) else None
+    tools = search_tools(protocol) if entry.get("search", True) and (search or protocol == "anthropic") else None
     off = tools is not None and not search
     match protocol:
         case "anthropic":
@@ -302,6 +304,8 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
                 out |= {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": effort}}
             if off:
                 out["tool_choice"] = {"type": "none"}
+            if schema:
+                out["output_config"] = out.get("output_config", {}) | {"format": {"type": "json_schema", "schema": schema}}
         case "openai-responses":
             out = {"model": model, "input": _responses_input(conv, entry), "stream": True, "store": False, "include": ["reasoning.encrypted_content"],
                    "reasoning": {"summary": "auto"} | ({"effort": effort} if effort else {})}
@@ -309,15 +313,13 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
                 out["instructions"] = instructions
             if "max_tokens" in entry:
                 out["max_output_tokens"] = entry["max_tokens"]
-            if off:
-                out["tool_choice"] = "none"
+            if schema:
+                out["text"] = {"format": {"type": "json_schema", "name": "reply", "schema": schema, "strict": True}}
         case "gemini-interactions":
             previous, steps = _interactions_input(conv, entry)
             generation: Body = {"max_output_tokens": entry.get("max_tokens", GEMINI_MAX_OUTPUT), "thinking_summaries": "auto"}
             if effort:
                 generation["thinking_level"] = effort
-            if off:
-                generation["tool_choice"] = "none"
             # Background interactions must be stored. Google does not carry the system instruction, the tools or the
             # generation settings over from the previous interaction.
             out = {"model": model, "input": steps, "store": True, "background": True, "stream": True, "generation_config": generation}
@@ -325,23 +327,80 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
                 out["system_instruction"] = instructions
             if previous:
                 out["previous_interaction_id"] = previous
+            if schema:
+                out["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
     if tools:
         out["tools"] = tools
     return out
 
 
-def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True,
+def mismatch(value: Any, schema: Body, where: str = "$") -> str | None:
+    """Where value departs from schema, in the subset of JSON Schema the scripts write: type, properties, required,
+    additionalProperties false, items and anyOf. None when it conforms."""
+    if "anyOf" in schema:
+        options = [mismatch(value, option, where) for option in schema["anyOf"]]
+        return None if None in options else f"{where} 不符合 anyOf 的任何一项（{'；'.join(o for o in options if o)}）"
+    kinds = schema.get("type", [])
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    if kinds and not any(_is(value, kind) for kind in kinds):
+        return f"{where} 应为 {'或'.join(kinds)}"
+    match value:
+        case dict():
+            fields = cast(dict[str, Any], value)
+            properties: dict[str, Body] = schema.get("properties", {})
+            if missing := [name for name in schema.get("required", []) if name not in fields]:
+                return f"{where} 缺少 {'、'.join(missing)}"
+            if schema.get("additionalProperties") is False and (extra := [name for name in fields if name not in properties]):
+                return f"{where} 多出 {'、'.join(extra)}"
+            return next((m for name, item in fields.items() if name in properties and (m := mismatch(item, properties[name], f"{where}.{name}"))), None)
+        case list() if "items" in schema:
+            return next((m for i, item in enumerate(cast(list[Any], value)) if (m := mismatch(item, schema["items"], f"{where}[{i}]"))), None)
+        case _:
+            return None
+
+
+def _is(value: Any, kind: str) -> bool:
+    match kind:
+        case "object":
+            return isinstance(value, dict)
+        case "array":
+            return isinstance(value, list)
+        case "string":
+            return isinstance(value, str)
+        case "boolean":
+            return isinstance(value, bool)
+        case "integer":
+            return isinstance(value, int) and not isinstance(value, bool)
+        case "number":
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        case _:
+            return value is None
+
+
+def _conforming(reply: Reply, schema: Body) -> None:
+    """Raises when an answer asked for in a schema is not JSON or departs from the schema; an endpoint that enforces the
+    schema does not give such an answer, so the error names the cause and is not sent again."""
+    try:
+        problem = mismatch(json.loads(reply.text), schema)
+    except json.JSONDecodeError as e:
+        problem = f"不是合法的 JSON（第 {e.pos} 个字符处：{e.msg}）"
+    if problem:
+        raise RuntimeError(f"回答不符合请求里的 JSON schema：{problem}。接口可能没有执行 schema，回答开头：{reply.text[:200]!r}")
+
+
+def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True, schema: Body | None = None,
          on_start: Callable[[str], None] | None = None, on_retry: Callable[[int, Exception], None] | None = None) -> Reply:
-    """Answers the conversation's last user turn. Failures a later attempt can get past are sent again after BACKOFF;
-    a paused search turn is continued. Once per call, an interaction Google no longer keeps, or a part of an earlier
-    turn the endpoint cannot verify, sends the turns concerned as text, as the conversation sends them from then on.
-    The answer is not added to the conversation: answered() does that."""
+    """Answers the conversation's last user turn, in JSON that conforms to schema when one is given. Failures a later
+    attempt can get past are sent again after BACKOFF; a paused search turn is continued. Once per call, an interaction
+    Google no longer keeps, or a part of an earlier turn the endpoint cannot verify, sends the turns concerned as text,
+    as the conversation sends them from then on. The answer is not added to the conversation: answered() does that."""
     reply: Reply | None = None
     rebuilt = False
     for _ in range(PAUSES + 1):
         attempt = 0
         while True:
-            request = body(entry, conv, effort, search, advance, reply if reply and reply.paused else None)
+            request = body(entry, conv, effort, search, advance, reply if reply and reply.paused else None, schema)
             try:
                 part_reply = streams.stream(entry, request, on_start)
                 break
@@ -366,6 +425,8 @@ def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = Fa
             part_reply = _joined(reply, part_reply)
         reply = part_reply
         if not reply.paused:
+            if schema and not reply.refusal:
+                _conforming(reply, schema)
             return reply
     assert reply is not None
     return reply

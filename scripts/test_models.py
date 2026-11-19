@@ -2,7 +2,6 @@
 # pyright: reportPrivateUsage=false
 import tempfile
 import unittest
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -65,17 +64,48 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(body["input"][1], {"type": "thought", "summary": [{"type": "text", "text": "c想"}]})
         self.assertEqual((body["system_instruction"], body["tools"]), ("规则\n\n追加", [{"type": "google_search"}, {"type": "url_context"}]))
 
-    def test_an_endpoint_that_can_search_is_offered_the_tool_on_every_turn_and_a_turn_may_turn_it_off(self) -> None:
+    def test_search_tools_go_with_a_searching_turn_and_claude_keeps_them_with_search_turned_off(self) -> None:
         conv = Conversation("", [user("q")])
-        off_choice: dict[WireProtocol, Callable[[dict[str, Any]], Any]] = {
-            "anthropic": lambda b: b["tool_choice"], "openai-responses": lambda b: b["tool_choice"],
-            "gemini-interactions": lambda b: b["generation_config"]["tool_choice"]}
-        for protocol, choice in off_choice.items():
+        claude_on, claude_off = (models.body(entry("anthropic"), conv, None, search=s) for s in (True, False))
+        self.assertEqual((claude_on["tools"], claude_off["tool_choice"]), (claude_off["tools"], {"type": "none"}))
+        for protocol in ("openai-responses", "gemini-interactions"):
             on, off = (models.body(entry(protocol), conv, None, search=s) for s in (True, False))
-            self.assertEqual(on["tools"], off["tools"])
-            self.assertIn(choice(off), ("none", {"type": "none"}))
+            self.assertEqual(on["tools"], models.search_tools(protocol))
+            self.assertFalse({"tools", "tool_choice"} & set(off) or "tool_choice" in off.get("generation_config", {}))
         self.assertNotIn("tools", models.body(entry("anthropic", search=False), conv, None, search=True))
         self.assertNotIn("thinking", models.body(entry("anthropic"), conv, None, search=False))
+
+    def test_a_schema_goes_where_each_api_takes_it(self) -> None:
+        conv, schema = Conversation("", [user("q")]), {"type": "object"}
+        claude = models.body(entry("anthropic"), conv, "high", search=False, schema=schema)
+        gpt = models.body(entry("openai-responses"), conv, None, search=False, schema=schema)
+        gemini = models.body(entry("gemini-interactions"), conv, None, search=False, schema=schema)
+        self.assertEqual(claude["output_config"], {"effort": "high", "format": {"type": "json_schema", "schema": schema}})
+        self.assertEqual(gpt["text"], {"format": {"type": "json_schema", "name": "reply", "schema": schema, "strict": True}})
+        self.assertEqual(gemini["response_format"], {"type": "text", "mime_type": "application/json", "schema": schema})
+
+
+class SchemaTest(unittest.TestCase):
+    SCHEMA: dict[str, Any] = {"type": "object", "properties": {"n": {"type": "integer"}, "r": {"type": ["string", "null"]},
+                                                                "v": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "boolean"}]}},
+                              "required": ["n", "r", "v"], "additionalProperties": False}
+
+    def test_a_value_is_checked_for_type_required_and_extra_properties_items_and_any_of(self) -> None:
+        self.assertIsNone(models.mismatch({"n": 1, "r": None, "v": ["a"]}, self.SCHEMA))
+        for wrong in ({"n": True, "r": None, "v": True}, {"n": 1, "v": True}, {"n": 1, "r": "", "v": True, "x": 0}, {"n": 1, "r": "", "v": [1]}):
+            self.assertIsNotNone(models.mismatch(wrong, self.SCHEMA), wrong)
+
+    def test_an_answer_departing_from_the_schema_is_an_error_and_a_refusal_is_not_checked(self) -> None:
+        conv = Conversation("", [user("q")])
+        for text, error in (('{"n": 1, "r": null, "v": false}', False), ('{"n": "1"}', True), ("先说两句：{}", True)):
+            with mock.patch.object(streams, "stream", return_value=Reply(text, {})):
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, "schema"):
+                        models.send(entry("anthropic"), conv, None, schema=self.SCHEMA)
+                else:
+                    self.assertEqual(models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).text, text)
+        with mock.patch.object(streams, "stream", return_value=Reply("", {}, refusal="cyber")):
+            self.assertEqual(models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal, "cyber")
 
 
 class AsTextTest(unittest.TestCase):

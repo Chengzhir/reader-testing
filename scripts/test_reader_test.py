@@ -17,7 +17,6 @@ from streams import Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]
 CLAUDE = cast(Entry, {"protocol": "anthropic", "base_url": "http://x/v1", "model": "m", "api_key": "k"})
-BROKEN = '{"bindings": [{"expression": "the slider", "means": "<span class="slider round"></span>"}]}'
 
 
 class Sent:
@@ -26,9 +25,12 @@ class Sent:
     def __init__(self, answer: Callable[[Conversation], Reply | Exception]) -> None:
         self.answer = answer
         self.calls: list[tuple[str, list[str], bool]] = []
+        self.schemas: list[dict[str, Any] | None] = []
 
-    def __call__(self, entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True, **_: Any) -> Reply:
+    def __call__(self, entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True,
+                 schema: dict[str, Any] | None = None, **_: Any) -> Reply:
         self.calls.append((conv.system, [t["text"] for t in conv.turns], advance))
+        self.schemas.append(schema)
         outcome = self.answer(conv)
         if isinstance(outcome, Exception):
             raise outcome
@@ -40,22 +42,15 @@ def json_reply(payload: dict[str, Any]) -> Reply:
 
 
 class AskTest(unittest.TestCase):
-    def test_a_reply_that_is_not_json_is_asked_again_and_the_conversation_keeps_the_turn_as_last_sent(self) -> None:
-        replies = iter([Reply(BROKEN, {}), json_reply({"belief": "好"})])
+    def test_an_answer_goes_into_the_conversation_and_a_refusal_leaves_it_as_it_was(self) -> None:
         conv = Conversation("你是读者。")
-        with mock.patch.object(models, "send", Sent(lambda c: next(replies))):
-            parsed, usage = reader_test.ask(CLAUDE, conv, [("读", False)], None)
-        self.assertEqual((parsed, len(usage)), ({"belief": "好"}, 2))
+        sent = Sent(lambda c: json_reply({"belief": "好"}))
+        with mock.patch.object(models, "send", sent):
+            parsed, usage = reader_test.ask(CLAUDE, conv, [("读", False)], None, reader_test.RESTATED)
+        self.assertEqual((parsed, len(usage), sent.schemas), ({"belief": "好"}, 1, [reader_test.RESTATED]))
         self.assertEqual([t["role"] for t in conv.turns], ["user", "assistant"])
-        self.assertTrue(conv.turns[0]["text"].startswith("读\n\n同一个请求上一次得到的回复不是合法的 JSON"))
-
-    def test_the_last_repair_keeps_the_raw_reply_and_a_refusal_leaves_the_conversation_as_it_was(self) -> None:
-        conv = Conversation("你是读者。")
-        with mock.patch.object(models, "send", Sent(lambda c: Reply(BROKEN, {}))):
-            parsed, usage = reader_test.ask(CLAUDE, conv, [("读", False)], None)
-        self.assertEqual((parsed, len(usage), len(conv.turns)), ({"raw": BROKEN}, 3, 2))
         with mock.patch.object(models, "send", Sent(lambda c: Reply("", {}, refusal="cyber"))):
-            parsed, _ = reader_test.ask(CLAUDE, conv, [("再读", False)], None)
+            parsed, _ = reader_test.ask(CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED)
         self.assertEqual((parsed["refusal"], len(conv.turns)), ("cyber", 2))
 
 
@@ -88,6 +83,8 @@ class RunTest(unittest.TestCase):
         self.assertTrue(all("第一句" not in text for text in firsts[1:]))
         self.assertEqual([advance for *_, advance in sent.calls], [True, True, True, False])
         self.assertEqual({system for system, *_ in sent.calls}, {"你是读者。"})
+        self.assertEqual(sent.schemas[1:], [reader_test.RESTATED, reader_test.ANSWERED, reader_test.OPINED])
+        self.assertEqual(list((sent.schemas[0] or {})["properties"]), list(reader_test.WHOLE_FIELDS))
         saved = Conversation.load(self.dir / "out" / "conv_whole-m.json")
         self.assertEqual((len(saved.turns), saved.endpoint, saved.model), (8, "claude", "m"))
 
@@ -146,17 +143,26 @@ class NotesStepTest(unittest.TestCase):
         return step, [turns[-1] for _, turns, _ in sent.calls]
 
     def test_lookup_is_granted_within_the_budget_and_its_reason_kept(self) -> None:
-        step, prompts = self.run_step(3, {"lookback": [1, 1, 2, 9], "why": "找主语"}, {"notes": []})
+        step, prompts = self.run_step(3, {"result": {"lookback": [1, 1, 2, 9], "why": "找主语"}}, {"notes": []})
         self.assertEqual((step["reply"], step.get("lookback"), step.get("why")), ({"notes": []}, [1, 2], ["找主语"]))
         self.assertIn("这一步还能申请 2 个单元", prompts[0])
         self.assertIn("这一步不能申请查阅", prompts[1])
         self.assertIn("你申请查阅的单元：\n[1] 第一句。\n[2] 第二句。", prompts[1])
 
     def test_a_request_for_nothing_new_withdraws_the_offer_once(self) -> None:
-        step, prompts = self.run_step(3, {"lookback": [1]}, {"lookback": [1]}, {"lookback": [2]})
+        step, prompts = self.run_step(3, {"result": {"lookback": [1]}}, {"result": {"lookback": [1]}}, {"lookback": [2]})
         self.assertEqual((step.get("lookback"), step["reply"], len(prompts)), ([1], {"lookback": [2]}, 3))
         self.assertIn("这一步还能申请 1 个单元", prompts[1])
         self.assertIn("这一步不能申请查阅", prompts[2])
+
+
+    def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(self) -> None:
+        offered, closed = reader_test.notes_schema(["belief"], 2), reader_test.notes_schema(["belief"], 0)
+        choices = offered["properties"]["result"]["anyOf"]
+        self.assertEqual((choices[0], choices[1], closed), (reader_test.LOOKBACK, closed, closed))
+        self.assertEqual(closed["required"], ["belief", "notes"])
+        self.assertIsNone(models.mismatch({"result": {"belief": "好", "notes": []}}, offered))
+        self.assertIsNotNone(models.mismatch({"result": {"lookback": [1], "why": "", "belief": "好"}}, offered))
 
 
 class ReportTest(unittest.TestCase):

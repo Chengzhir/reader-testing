@@ -28,7 +28,7 @@ import models
 import streams
 from endpoints import Entry
 from models import Conversation, Media, Segment
-from streams import Usage
+from streams import Body, Usage
 
 END, CLOSE = "。！？!?", "”’」』）)\"'"
 # A Markdown image on a line of its own: ![alt](path "title").
@@ -48,6 +48,29 @@ WHOLE_FIELDS = {
     "reread": "reread：你读的时候需要回溯前文的位置，每项写 unit 与 why。",
     "outside_knowledge": f"outside_knowledge：{OUTSIDE}，每项写 unit 与 fact。",
 }
+# The JSON schema of each field, in the subset every endpoint enforces: an object lists all its properties as required
+# and allows no others, so a field a reader may leave out takes null.
+STRING: Body = {"type": "string"}
+INTEGER: Body = {"type": "integer"}
+BOOLEAN: Body = {"type": "boolean"}
+
+
+def array(items: Body) -> Body:
+    return {"type": "array", "items": items}
+
+
+def record(**properties: Body) -> Body:
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+UNIT_SCHEMAS: dict[str, Body] = {"bindings": array(record(expression=STRING, means=STRING, unsure=BOOLEAN)), "belief": STRING,
+                                 "revised": {"type": ["string", "null"]}, "expect": STRING, "outside_knowledge": array(STRING)}
+WHOLE_SCHEMAS: dict[str, Body] = {"bindings": array(record(unit=INTEGER, expression=STRING, means=STRING, unsure=BOOLEAN)),
+                                  "reread": array(record(unit=INTEGER, why=STRING)), "outside_knowledge": array(record(unit=INTEGER, fact=STRING))}
+LOOKBACK = record(lookback=array(INTEGER), why=STRING)
+RESTATED = record(restatement=STRING)
+ANSWERED = record(answers=array(record(q=STRING, a=STRING)))
+OPINED = record(opinions=array(record(n=INTEGER, a=STRING)))
 # restatement is asked once the material is read, in a turn of its own.
 type Mode = Literal["whole", "incremental", "notes"]
 FIELDS_OF: dict[Mode, tuple[str, ...]] = {"whole": (*WHOLE_FIELDS, "restatement"), "incremental": (*UNIT_FIELDS, "restatement"),
@@ -72,7 +95,6 @@ RESTATE = '用你自己的话，按顺序复述这份材料讲的机制或要点
 QUESTIONS = '回答下面的问题。只输出一个 JSON 对象：{{"answers": [{{"q": "问题", "a": "你的回答"}}]}}\n{questions}'
 OPEN = ('下面的问题没有标准答案，按你自己的知识、立场与目的回答：说出针对的是什么（{cite}），理由是什么。'
         '只输出一个 JSON 对象：{{"opinions": [{{"n": 题号, "a": "你的回答"}}]}}\n{questions}')
-REPAIRS = 2
 TURN_NAMES = {"report": "读后报告", "restatement": "复述", "questions": "理解题", "opinions": "开放题"}
 DECLINED_ADVICE = (
     "Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒。可以改动以下三处之一再重跑：\n"
@@ -177,54 +199,25 @@ def split_units(text: str, base: Path = Path()) -> list[Unit]:
     return units + (["\n".join(fence)] if fence else [])
 
 
-def parse(reply: str) -> Parsed:
-    m = re.search(r"\{.*\}", reply, re.S)
-    try:
-        return json.loads(m.group(0)) if m else {"raw": reply}
-    except json.JSONDecodeError:
-        return {"raw": reply}
-
-
-def repair_note(reply: str) -> str:
-    m = re.search(r"\{.*\}", reply, re.S)
-    try:
-        json.loads(m.group(0) if m else reply)
-        problem = "回复里没有 JSON 对象"
-    except json.JSONDecodeError as e:
-        problem = f"第 {e.pos} 个字符处：{e.msg}"
-    return f"\n\n同一个请求上一次得到的回复不是合法的 JSON（{problem}）。字符串里的双引号要写成 \\\"。只输出一个合法的 JSON 对象。"
-
-
 def retried(attempt: int, error: Exception) -> None:
     print(f"retry {attempt}: {error}", file=sys.stderr, flush=True)
 
 
-def ask(entry: Entry, conv: Conversation, segments: Sequence[Segment], effort: str | None, advance: bool = True) -> tuple[Parsed, list[Usage]]:
-    """Adds a user turn and gets its parsed answer, with the usage of every billed call it took. A reply that is not
-    JSON is asked for again with a note at the end of the same turn: the conversation keeps the turn as last sent, the
-    one the kept answer was given to. A refused turn leaves the conversation as it was."""
-    usages: list[Usage] = []
-    sent = list(segments)
-    conv.turns.append(models.user_turn(sent))
-    repairs = 0
-    while True:
-        try:
-            reply = models.send(entry, conv, effort, advance=advance, on_retry=retried)
-        except (streams.Retryable, RuntimeError) as e:
-            raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
-        usages.append(reply.usage)
-        # A refusal is reported, not worked around: changing the request is the caller's decision.
-        if reply.refusal:
-            conv.turns.pop()
-            return {"raw": "refusal", "refusal": reply.refusal}, usages
-        parsed = parse(reply.text)
-        if "raw" not in parsed or repairs == REPAIRS:
-            models.answered(conv, entry, reply)
-            return parsed, usages
-        # Readers quote HTML such as class="slider round" without escaping the quotes, which loses the whole step.
-        repairs += 1
-        sent.append((repair_note(reply.text), False))
-        conv.turns[-1] = models.user_turn(sent)
+def ask(entry: Entry, conv: Conversation, segments: Sequence[Segment], effort: str | None, schema: Body,
+        advance: bool = True) -> tuple[Parsed, list[Usage]]:
+    """Adds a user turn and gets its answer, given in JSON that conforms to schema, with the usage of the call. A
+    refused turn leaves the conversation as it was."""
+    conv.turns.append(models.user_turn(segments))
+    try:
+        reply = models.send(entry, conv, effort, advance=advance, schema=schema, on_retry=retried)
+    except (streams.Retryable, RuntimeError) as e:
+        raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
+    # A refusal is reported, not worked around: changing the request is the caller's decision.
+    if reply.refusal:
+        conv.turns.pop()
+        return {"raw": "refusal", "refusal": reply.refusal}, [reply.usage]
+    models.answered(conv, entry, reply)
+    return json.loads(reply.text), [reply.usage]
 
 
 @dataclass
@@ -244,9 +237,9 @@ class Run:
             raise Declined()
         return step
 
-    def turn(self, k: int | str, segments: Sequence[Segment], last: bool = False) -> Parsed:
+    def turn(self, k: int | str, segments: Sequence[Segment], schema: Body, last: bool = False) -> Parsed:
         """One turn of the conversation; the last turn of a run leaves no cache breakpoint for a later call to read."""
-        reply, usage = ask(self.entry, self.conv, segments, self.effort, advance=not last)
+        reply, usage = ask(self.entry, self.conv, segments, self.effort, schema, advance=not last)
         return self.record({"k": k, "reply": reply, "usage": usage})["reply"]
 
 
@@ -269,37 +262,43 @@ def material(units: Sequence[Unit]) -> list[Segment]:
     return [(MATERIAL_HEAD, False), *(piece for k, unit in enumerate(units, 1) for piece in numbered(k, unit)), ("\n", False)]
 
 
-def after_reading(fields: Collection[str], key: Key, cite: str) -> list[tuple[str, str]]:
+# A turn after reading: its name in the result, its prompt and the schema of its answer.
+type Asked = tuple[str, str, Body]
+
+
+def after_reading(fields: Collection[str], key: Key, cite: str) -> list[Asked]:
     """The turns after reading, in order: the restatement, the questions, the open questions, each when asked for."""
-    turns: list[tuple[str, str]] = []
+    turns: list[Asked] = []
     if "restatement" in fields:
-        turns.append(("restatement", RESTATE))
+        turns.append(("restatement", RESTATE, RESTATED))
     if asked := [q["q"] for q in key.get("questions", [])]:
-        turns.append(("questions", QUESTIONS.format(questions="\n".join(f"- {q}" for q in asked))))
+        turns.append(("questions", QUESTIONS.format(questions="\n".join(f"- {q}" for q in asked)), ANSWERED))
     if asked := [q["q"] for q in key.get("open_questions", [])]:
-        turns.append(("opinions", OPEN.format(cite=cite, questions="\n".join(f"{n}. {q}" for n, q in enumerate(asked, 1)))))
+        turns.append(("opinions", OPEN.format(cite=cite, questions="\n".join(f"{n}. {q}" for n, q in enumerate(asked, 1))), OPINED))
     return turns
 
 
-def ask_turns(run: Run, turns: Sequence[tuple[str, str]], lead: Sequence[Segment] = ()) -> None:
+def ask_turns(run: Run, turns: Sequence[Asked], lead: Sequence[Segment] = ()) -> None:
     """Asks the turns in order; lead (the material, or the notes) goes with the first."""
-    for i, (k, text) in enumerate(turns):
-        run.turn(k, models.merged([*(lead if i == 0 else ()), (text, False)]), last=i == len(turns) - 1)
+    for i, (k, text, schema) in enumerate(turns):
+        run.turn(k, models.merged([*(lead if i == 0 else ()), (text, False)]), schema, last=i == len(turns) - 1)
 
 
-def whole_turns(units: Sequence[Unit], fields: Collection[str], key: Key) -> list[tuple[str, str]]:
+def whole_turns(units: Sequence[Unit], fields: Collection[str], key: Key) -> list[Asked]:
     names = [name for name in WHOLE_FIELDS if name in fields]
-    report = [("report", REPORT.format(fields="\n".join(WHOLE_FIELDS[name] for name in names)) + visual(units, names))] if names else []
+    asked = REPORT.format(fields="\n".join(WHOLE_FIELDS[name] for name in names)) + visual(units, names)
+    report = [("report", asked, record(**{name: WHOLE_SCHEMAS[name] for name in names}))] if names else []
     return report + after_reading(fields, key, "涉及具体内容时写出单元编号")
 
 
 def run_incremental(run: Run, units: Sequence[Unit], fields: Collection[str], key: Key) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     asked = UNIT_ASK.format(fields="\n".join(UNIT_FIELDS[name] for name in names))
+    schema = record(**{name: UNIT_SCHEMAS[name] for name in names})
     after = after_reading(fields, key, "涉及具体内容时写出单元编号")
     for k, unit in enumerate(units, 1):
         lead = [(UNITS_FIRST, False)] if k == 1 else []
-        run.turn(k, models.merged([*lead, *numbered(k, unit), (f"\n{asked}{visual([unit], names)}", False)]), last=k == len(units) and not after)
+        run.turn(k, models.merged([*lead, *numbered(k, unit), (f"\n{asked}{visual([unit], names)}", False)]), schema, last=k == len(units) and not after)
         print(f"unit {k}/{len(units)}", flush=True)
     ask_turns(run, after)
 
@@ -316,6 +315,13 @@ def notes_prompt(units: Sequence[Unit], k: int, notes: list[str], looked: list[i
     return [(NOTES_HEAD.format(cap=cap, lookback=lookback), True), *models.merged(tail)]
 
 
+def notes_schema(names: Sequence[str], budget: int) -> Body:
+    """A unit's report, or while lookup is offered, a choice between asking for units and the report. OpenAI takes no
+    anyOf at the root of a schema, so the choice is the one property result."""
+    report = record(**{name: UNIT_SCHEMAS[name] for name in names}, notes=array(STRING))
+    return record(result={"anyOf": [LOOKBACK, report]}) if budget else report
+
+
 def notes_step(run: Run, units: Sequence[Unit], k: int, notes: list[str], cap: int, lookback: int, names: Sequence[str]) -> Step:
     """Reads unit k from the notes, in calls of their own; lookup stays offered while it can show units the reader has
     not had back."""
@@ -326,7 +332,9 @@ def notes_step(run: Run, units: Sequence[Unit], k: int, notes: list[str], cap: i
     while True:
         budget = min(lookback, k - 1) - len(looked) if offered else 0
         prompt = notes_prompt(units, k, notes, looked, budget, cap, lookback, names)
-        reply, used = ask(run.entry, Conversation(run.conv.system), prompt, run.effort, advance=False)
+        reply, used = ask(run.entry, Conversation(run.conv.system), prompt, run.effort, notes_schema(names, budget), advance=False)
+        if budget and "result" in reply:
+            reply = cast(Parsed, reply["result"])
         usage += used
         if "lookback" not in reply or not budget:
             return {"k": k, "lookback": looked, "why": reasons, "reply": reply, "usage": usage}

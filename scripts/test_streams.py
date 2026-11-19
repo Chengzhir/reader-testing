@@ -157,6 +157,11 @@ class StreamTest(unittest.TestCase):
             with mock.patch.object(streams, "_sdk_events", failing), self.assertRaisesRegex(kind, "Insufficient"):
                 streams.stream(entry("anthropic"), {})
 
+    def test_a_gpt_refusal_is_an_error_that_is_not_sent_again(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "拒绝回答：不能") as caught:
+            read("openai-responses", {"type": "response.refusal.delta", "output_index": 0, "content_index": 0, "delta": "不能"}, ENDINGS["openai-responses"])
+        self.assertNotIsInstance(caught.exception, streams.Retryable)
+
     def test_a_token_request_whose_connection_failed_is_retryable(self) -> None:
         with google(Interactions(streams.TransportError("EOF occurred in violation of protocol"))), self.assertRaisesRegex(streams.Retryable, "TransportError: EOF"):
             streams.stream(entry("gemini-interactions"), {})

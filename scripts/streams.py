@@ -150,12 +150,15 @@ def _read_responses(events: Iterable[Event]) -> Reply:
     # With web search the answer may come as several message items, a short one before the searches.
     parts = _Parts(sep="\n\n")
     thought = _Parts(sep="\n\n")
+    refusal = ""
     searches = 0
     for ev in events:
         part = (ev.get("output_index"), ev.get("content_index"))
         match ev:
             case {"type": "response.output_text.delta", "delta": str(piece)}:
                 parts.add(part, piece)
+            case {"type": "response.refusal.delta", "delta": str(piece)}:
+                refusal += piece
             case {"type": "response.reasoning_summary_text.delta", "delta": str(piece)}:
                 thought.add((ev.get("output_index"), ev.get("summary_index")), piece)
             case {"type": "response.output_text.annotation.added", "annotation": {"type": "url_citation", **note}}:
@@ -164,6 +167,9 @@ def _read_responses(events: Iterable[Event]) -> Reply:
                 searches += 1
             case {"type": "response.incomplete", "response": response}:
                 raise Truncated(json.dumps(response.get("incomplete_details") or {}, ensure_ascii=False))
+            case {"type": "response.completed"} if refusal:
+                # A refusal comes in place of the answer that a JSON schema asked for; sending it again gets the same.
+                raise RuntimeError(f"模型拒绝回答：{refusal}")
             case {"type": "response.completed", "response": response}:
                 text, citations = parts.assemble()
                 return Reply(text, response.get("usage") or {}, searches=searches, citations=citations, raw=tuple(response.get("output") or ()),
