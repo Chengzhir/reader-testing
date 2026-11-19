@@ -280,4 +280,5 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 - `scripts/endpoints.py` 负责读取配置文件；`scripts/models.py` 负责保存与回放对话；`scripts/streams.py` 负责经三家官方 SDK 发起流式调用；`scripts/agy.py` 负责以非交互模式运行 agy。
 - `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，浏览器授权由 Google 的 google-auth-oauthlib 完成，用 `uv run` 运行，步骤见 README。
 - `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`、`scripts/test_models.py`、`scripts/test_streams.py`、`scripts/test_agy.py` 为回归测试脚本。在 `scripts` 目录下，使用技能目录内 `.venv` 中的 Python 运行 `python -m unittest test_reader_test test_consult test_endpoints test_models test_streams test_agy`。
-- `pyproject.toml`：Pyright 类型检查的配置（strict 模式）。类型检查与回归测试都使用技能目录下的 `.venv`：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib`。
+- `pyproject.toml`：Pyright 类型检查（strict 模式）与 isort、black 格式化的配置。类型检查、格式化与回归测试均使用技能目录下的 `.venv`，准备步骤为先运行 `uv venv --python 3.15 .venv`，再运行 `uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib black isort`。
+- `.githooks/pre-commit`：提交前格式化钩子，启用方式与行为见 README 的“检查配置”一节。

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Checks the staged content of staged Python files with isort and black from .venv, and aborts the commit if any file
+# needs formatting. For each file that needs formatting, formats it in place when its working copy matches the staged
+# content so that re-running git add stages the formatted version; when the working copy has unstaged changes, only
+# reports the file.
+set -euo pipefail
+mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+[ ${#files[@]} -eq 0 ] && exit 0
+python=.venv/Scripts/python.exe
+[ -x "$python" ] || python=.venv/bin/python
+formatted=() reported=()
+for file in "${files[@]}"; do
+  if git show ":$file" | "$python" -m isort --check-only --quiet --filename "$file" - >/dev/null 2>&1 &&
+    git show ":$file" | "$python" -m black --check --quiet --stdin-filename "$file" - >/dev/null 2>&1; then
+    continue
+  fi
+  if git diff --quiet -- "$file"; then
+    "$python" -m isort --quiet -- "$file"
+    "$python" -m black --quiet -- "$file"
+    formatted+=("$file")
+  else
+    reported+=("$file")
+  fi
+done
+[ ${#formatted[@]} -eq 0 ] && [ ${#reported[@]} -eq 0 ] && exit 0
+if [ ${#formatted[@]} -gt 0 ]; then
+  echo "pre-commit：以下文件的暂存内容不符合 isort 与 black 的格式要求，已在工作区中格式化；请检查改动，重新 git add 后再提交：" >&2
+  printf '  %s\n' "${formatted[@]}" >&2
+fi
+if [ ${#reported[@]} -gt 0 ]; then
+  echo "pre-commit：以下文件的暂存内容不符合 isort 与 black 的格式要求，且工作区中仍有未暂存改动，未作自动格式化；请自行格式化并暂存后再提交：" >&2
+  printf '  %s\n' "${reported[@]}" >&2
+fi
+exit 1

@@ -36,11 +36,11 @@
 
 ## 检查配置
 
-回归测试与类型检查使用技能目录下的 `.venv`，先在技能目录下准备这个环境：
+回归测试、类型检查与格式化均使用技能目录下的 `.venv`；先在技能目录下准备 `.venv`：
 
 ```bash
 uv venv --python 3.15 .venv
-uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib
+uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib black isort
 ```
 
 再在 `scripts` 目录下用这个环境的 Python 运行回归测试（Windows 上把 `../.venv/bin/python` 换成 `..\.venv\Scripts\python`）：
@@ -49,7 +49,9 @@ uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib
 ../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints test_models test_streams test_agy
 ```
 
-修改脚本后，在技能目录下运行 `uvx basedpyright` 或 `pyright` 执行类型检查，配置文件为 `pyproject.toml`。
+修改脚本后，在技能目录下运行 `uvx basedpyright` 或 `pyright` 执行类型检查，配置文件为 `pyproject.toml`。脚本使用 isort 与 black 格式化，配置文件同样为 `pyproject.toml`。在技能目录（即本仓库的根目录）下运行一次 `git config core.hooksPath .githooks` 后，每次提交前，钩子 `.githooks/pre-commit` 会使用 `.venv` 中的 isort 与 black 检查 Python 文件的暂存内容；若有文件需要格式化，`.githooks/pre-commit` 会中止当前提交。对于需要格式化的文件，`.githooks/pre-commit` 按工作区是否有未暂存改动分别处理。若文件在工作区中没有未暂存改动，`.githooks/pre-commit` 会在工作区中直接格式化该文件；此时需检查改动，重新 `git add` 后再提交。若文件在工作区中仍有未暂存改动，`.githooks/pre-commit` 只列出文件名、不作改动；此时需自行格式化并暂存后再提交。
+
+`.vscode/settings.json` 配置 VS Code 在保存 Python 文件时使用 Black Formatter 与 isort 扩展格式化代码并整理导入，同时配置两个扩展调用所选 Python 解释器中的 black 与 isort。在 VS Code 中安装 Black Formatter 与 isort 扩展后配置才会生效；当所选解释器为技能目录下的 `.venv` 时，扩展与 `.githooks/pre-commit` 使用同一版本的 black 与 isort。
 
 再用一个接口发送一次真实请求：
 
