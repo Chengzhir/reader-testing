@@ -16,6 +16,7 @@ way, so the reader can be asked further. Attachments are sent from copies named 
 """
 import argparse
 import hashlib
+import re
 import shutil
 import sys
 import time
@@ -36,6 +37,8 @@ from models import Conversation, Media, Segment
 
 RULES = Path(__file__).resolve().parent.parent / "rules"
 REDIRECT_TIMEOUT = 10
+# Google's grounding links, as a citation's address or written into an answer (agy writes them as Markdown links).
+REDIRECT = re.compile(r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w\-=]+")
 
 
 def snapshot(path: str | Path, store: Path) -> Media:
@@ -73,9 +76,10 @@ def _target(entry: Entry, url: str) -> str:
         return url
 
 
-def resolve(entry: Entry, citations: Iterable[streams.Citation]) -> dict[str, str]:
-    """Google's citation links are short-lived redirects; map each to the page it points at."""
-    links = list(dict.fromkeys(c.url for c in citations if "/grounding-api-redirect/" in c.url))
+def resolve(entry: Entry, citations: Iterable[streams.Citation], text: str) -> dict[str, str]:
+    """Google's grounding links are short-lived redirects; map each, cited or written in the answer, to the page it
+    points at."""
+    links = list(dict.fromkeys([*(c.url for c in citations if REDIRECT.fullmatch(c.url)), *REDIRECT.findall(text)]))
     with ThreadPoolExecutor(max_workers=8) as pool:
         return dict(zip(links, pool.map(partial(_target, entry), links)))
 
@@ -136,7 +140,7 @@ def main() -> None:
     started = time.time()
     try:
         # A long background generation can be looked up at Google by this id while the script waits.
-        reply = models.send(entry, conv, effort, search=a.search, on_start=lambda created: print(f"[interaction {created}]", file=sys.stderr, flush=True),
+        reply = models.send(entry, conv, effort, search=a.search, on_start=lambda started: print(f"[{started}]", file=sys.stderr, flush=True),
                             on_retry=lambda n, e: print(f"[retry {n}: {e}]", file=sys.stderr, flush=True))
     except (streams.Retryable, RuntimeError) as e:
         sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
@@ -147,7 +151,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     conv.save(conv_path)
     reply_path = out / f"reply_{a.name}_{sum(t['role'] == 'assistant' for t in conv.turns)}.md"
-    reply_path.write_text(with_sources(reply.text, reply.citations, resolve(entry, reply.citations)))
+    targets = resolve(entry, reply.citations, reply.text)
+    reply_path.write_text(REDIRECT.sub(lambda link: targets.get(link[0], link[0]), with_sources(reply.text, reply.citations, targets)))
     flat = {k: v for k, v in reply.usage.items() if isinstance(v, (int, float))}
     print(f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n")
     print(reply_path.read_text())

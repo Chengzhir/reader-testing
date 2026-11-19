@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import consult
@@ -50,6 +50,14 @@ class MessageTest(unittest.TestCase):
         text = consult.with_sources("甲乙。丙丁。", citations, {"https://r/1": "https://a.example/"})
         self.assertEqual(text, "甲乙。[1]丙丁。[1,2]\n\n来源：\n1. a https://a.example/\n2. b https://r/2\n")
         self.assertEqual(consult.with_sources("无来源", [], {}), "无来源")
+
+    def test_google_s_redirects_are_resolved_whether_cited_or_written_in_the_answer(self) -> None:
+        cited, written = (f"https://vertexaisearch.cloud.google.com/grounding-api-redirect/{n}" for n in ("AUZ_a-1", "AUZ_b=2"))
+        def target(entry: Entry, url: str) -> str:
+            return url.replace("vertexaisearch", "x")
+        with mock.patch.object(consult, "_target", target):
+            targets = consult.resolve(cast(Entry, {}), [Citation(1, cited, "a"), Citation(2, "https://y/", "b")], f"见 [b]({written})。")
+        self.assertEqual(targets, {cited: target(cast(Entry, {}), cited), written: target(cast(Entry, {}), written)})
 
 
 class AskTest(unittest.TestCase):

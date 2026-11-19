@@ -6,14 +6,15 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+import agy
 import models
 import streams
-from endpoints import Entry, WireProtocol
+from endpoints import ApiProtocol, Entry, WireProtocol
 from models import Conversation, Turn
 from streams import Reply
 
 BASE = "http://x/v1"
-PROTOCOLS: tuple[WireProtocol, ...] = ("openai-responses", "gemini-interactions", "anthropic")
+PROTOCOLS: tuple[ApiProtocol, ...] = ("openai-responses", "gemini-interactions", "anthropic")
 
 
 def entry(protocol: WireProtocol, base_url: str = BASE, model: str = "m", **extra: Any) -> Entry:
@@ -108,6 +109,56 @@ class SchemaTest(unittest.TestCase):
             self.assertEqual(models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal, "cyber")
 
 
+class AgyTest(unittest.TestCase):
+    AGY = cast(Entry, {"protocol": "antigravity-cli", "model": "gemini-4-neon"})
+
+    def held(self, conversation: str, tools: tuple[str, ...]) -> Turn:
+        return answer("antigravity-cli", "甲答", base_url="", raw=[{"conversation_id": conversation, "tools": list(tools)}])
+
+    @staticmethod
+    def text(request: agy.Request) -> str:
+        return "".join(p for p in request.pieces if isinstance(p, str))
+
+    def test_a_turn_goes_on_in_the_latest_conversation_with_later_turns_and_added_instructions_as_text(self) -> None:
+        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2"), answer("anthropic", "克答", thinking="克想"),
+                                     user("q3", system="追加")])
+        request = models.agy_request(self.AGY, conv, search=False, schema=None)
+        text = self.text(request)
+        self.assertEqual((request.conversation, request.instruction, request.tools), ("c1", "", agy.tools(True, False)))
+        self.assertTrue(text.startswith(f"{models.AGY_LATER}{models.AGY_ANSWER}\n{models.AGY_ADDED}。\n"))
+        self.assertIn('<turn index="1">\n<user>\nq2\n</user>\n<your_response>\n<thinking>\n克想\n</thinking>\n克答\n</your_response>\n</turn>', text)
+        self.assertIn("<additional_instructions>\n追加\n</additional_instructions>", text)
+        self.assertTrue(text.endswith("<current_turn>\nq3\n</current_turn>"))
+
+    def test_a_new_conversation_takes_every_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(self) -> None:
+        conv = Conversation("规则", [user("q1", system="追加"), answer("anthropic", "克答"), user("q2")])
+        request = models.agy_request(self.AGY, conv, search=False, schema={"type": "object"})
+        self.assertEqual((request.conversation, request.instruction, request.tools), (None, "规则\n\n追加", ("view_file", "search_web", "finish")))
+        self.assertTrue(self.text(request).startswith(models.AGY_EARLIER))
+        self.assertIn("<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>", self.text(request))
+        self.assertEqual(models.agy_request(self.AGY, Conversation("规则", [user("q")]), False, None).pieces, ["q"])
+
+    def test_a_turn_needing_a_tool_its_conversation_lacks_is_an_error(self) -> None:
+        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2")])
+        with self.assertRaisesRegex(RuntimeError, "finish"):
+            models.agy_request(self.AGY, conv, search=True, schema={"type": "object"})
+        reader = Conversation("规则", [user("q1"), self.held("c1", agy.tools(True, True)), user("q2")])
+        self.assertEqual(models.agy_request(self.AGY, reader, search=True, schema=None).conversation, "c1")
+
+    def test_a_conversation_agy_no_longer_has_is_sent_again_as_text(self) -> None:
+        conv = Conversation("规则", [user("q1"), self.held("c1", agy.tools(False, False)), user("q2")])
+        requests: list[agy.Request] = []
+
+        def fake(entry: Entry, request: agy.Request, effort: str | None, on_start: Any = None) -> Reply:
+            requests.append(request)
+            if request.conversation:
+                raise streams.Gone("gone")
+            return Reply("答", {})
+        with mock.patch.object(agy, "run", fake):
+            self.assertEqual(models.send(self.AGY, conv, None).text, "答")
+        self.assertEqual(([r.conversation for r in requests], conv.turns[1].get("as_text")), (["c1", None], True))
+
+
 class AsTextTest(unittest.TestCase):
     def send(self, conv: Conversation, target: Entry, *outcomes: Reply | Exception) -> tuple[Reply, list[dict[str, Any]]]:
         bodies: list[dict[str, Any]] = []
@@ -156,7 +207,8 @@ class AsTextTest(unittest.TestCase):
             _, bodies = self.send(conv, entry("gemini-interactions"), error, Reply("ok", {}))
             self.assertEqual(("previous_interaction_id" in bodies[0], "previous_interaction_id" in bodies[1]), (True, False))
         with self.assertRaises(RuntimeError):
-            self.send(Conversation("", [user("q1")]), entry("gemini-interactions"), streams.Gone("404 model not found"))
+            self.send(Conversation("", [user("q1"), answer("gemini-interactions", "g1", interaction_id="i1"), user("q2")]),
+                      entry("gemini-interactions"), streams.Gone("404"), streams.Gone("404"))
 
 
 class PartTest(unittest.TestCase):

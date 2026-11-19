@@ -218,11 +218,12 @@ uv run scripts/consult.py ask [--endpoint 接口名] [--system 文件 ...] [--ou
 
 ## 对话的保存与回放
 
-两个脚本的对话都由 `models.py` 保存与发送。一个对话由系统指令与依次的各轮组成。每一轮除保存回答正文与思考明文外，还一并保存接口返回的原始数据：Claude 的内容块（含带签名的思考块）、Responses API 的全部输出项（含加密的推理项），以及 Gemini 的 Interaction ID。后续请求按历史轮次是否出自当前接口分别处理：
+两个脚本的对话都由 `models.py` 保存与发送。一个对话由系统指令与依次的各轮组成。每一轮除保存回答正文与思考明文外，还一并保存接口返回的原始数据：Claude 的内容块（含带签名的思考块）、Responses API 的全部输出项（含加密的推理项）、Gemini 的 Interaction ID，以及本机 Antigravity CLI（`agy`）的对话 ID 与创建该对话时的工具。后续请求按历史轮次是否出自当前接口分别处理：
 
 - 发往产生该轮回复的同一接口（协议与地址均相同）时，不论本次是否更换模型、修改系统指令或开关联网搜索，脚本均带回保存的原始输出（含未带签名的 Claude 思考块），由接口自行决定模型读取其中的哪些内容。Gemini 从该接口最近的一个 Interaction 续接，将该 Interaction 之后的各轮作为请求的输入步骤发出。
-- 向其他接口回放某一轮时，脚本按目标接口的消息格式发送该轮正文。对于该轮包含的思考明文，脚本在发往 Claude 的请求中使用不带签名的 `thinking` 块，在发往 Gemini 的请求中使用不带签名的 `thought` 步骤，在发往 GPT 的请求中将思考明文包在 `<thinking>` 标签内，拼接在该轮正文之前。
-- 续接对话时追加的系统指令，发给 Claude 时作为对话中途的 `system` 消息置于本轮用户消息之后，此前各轮消息不变；发给 Gemini 与 GPT 时与原有的系统指令合并。
+- 向其他接口回放某一轮时，脚本按目标接口的消息格式发送该轮正文。对于该轮包含的思考明文，脚本在发往 Claude 的请求中使用不带签名的 `thinking` 块，在发往 Gemini 的请求中使用不带签名的 `thought` 步骤，在发往 GPT 的请求中将思考明文包在 `<thinking>` 标签内，拼接在该轮正文之前。由于 agy 的输入只接受文本，脚本会将这些轮次整理为带标签的文字记录（`<history>`、`<user>`、`<your_response>`），思考明文同样置于 `<thinking>` 标签内。
+- 续接对话时追加的系统指令，发给 Claude 时作为对话中途的 `system` 消息置于本轮用户消息之后，此前各轮消息不变；发给 Gemini 与 GPT 时与原有的系统指令合并；发给 agy 时，若续接原有 agy 对话则置于本轮消息的 `<additional_instructions>` 标签内，若新建 agy 对话则与原有的系统指令合并。
+- agy 自行保存对话，对话的系统指令与工具在 agy 创建对话时确定，以后不能更改。系统指令写在工作目录里自定义 agent 文件（`.agents/agents/reader-testing.md`）的正文中；frontmatter 设 `inheritCustomizations: false` 与 `excludeDefaultComponents: true`，因此 agy 不会加载使用者自己的技能、规则、插件与 MCP 服务，也不会加载其默认的提示段与工具。新建的对话默认启用打开文件的 `view_file`；若接口支持联网搜索，不论该对话首轮是否需要搜索，均同时启用 `search_web`；若该对话首轮需要 JSON schema，则同时启用 `finish`，agy 经该工具接收按 schema 生成的回答。只要该接口此前已有回答且 agy 中仍存在对应对话，脚本就会续接最近一次回答所在的 agy 对话，并将该回答之后由其他接口产生的各轮及追加的指令以文字记录的形式置于本轮消息之前，使服务商对该对话已有的缓存继续可用；若该对话在创建时未启用本轮所需的工具，脚本直接报错退出，不另建对话。只有在该接口此前没有回答，或 agy 中已不存在该对话时，脚本才新建 agy 对话，将原有系统指令与本轮及此前追加的全部指令合并作为新对话的系统指令；若此前已有其他轮次，则将其以文字记录的形式写入第一条消息。续接带有 `finish` 的对话、进行不需要 JSON schema 的轮次时，若模型仍调用 `finish`，agy 会将 `finish` 的参数作为一段正文输出，脚本会从回答中移除这段内容。
 - 接口因无法校验签名或加密内容而返回 400 时，脚本移除报错轮次的签名或加密内容后重发请求：Claude 接口返回思考签名校验错误时，脚本在重发请求中移除报错轮次及之后由同一接口生成的各轮思考块的签名（对于执行前文一致性校验的模型，修改早先内容还可能使后续思考块无法通过该项校验，因此脚本将后续轮次纳入处理范围；对话中追加系统指令后，报错中的消息编号不能直接作为轮次下标，脚本在重发请求中移除同一接口所生成各轮的思考块签名）；若 Claude 接口因不接受无签名 `thinking` 块而再次返回 400，脚本删除这些 `thinking` 块后再重发一次。GPT 接口返回 `invalid_encrypted_content` 错误时，脚本仅将报错指出的轮次改为上述拼入 `<thinking>` 标签的文本形式，然后重发请求。Gemini 接口返回思维签名错误，或所续接的 Interaction 在 Google 服务端已不存在（返回 404）时，脚本不再续接旧的 Interaction，将该接口的各轮全部按上述不带签名的步骤发出。重发后若再次报错、且报错指出的位置仍有可降级的轮次，则继续修改并重发；若报错指出的位置已无可修改的轮次，则不再重发并直接报错。其他错误不触发这一回退处理。
 
 ## 多次调用之间的缓存
@@ -243,38 +244,40 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 ## 配置
 
-两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-neon，加 `--model gemini-4-carbon` 改用 carbon：
+两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口，另设一个经本机 `agy` 调用模型的 `agy` 接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-neon，加 `--model gemini-4-carbon` 改用 carbon：
 
 | 字段 | 含义 |
 | --- | --- |
-| `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站）。脚本经三家的官方 SDK（google-genai、openai、anthropic）发送请求 |
-| `base_url` | 接口地址，写到 API 版本为止，与官方文档里的地址形式相同；官方地址见示例文件。Agent Platform 的地址含项目 ID 与区域（`https://aiplatform.googleapis.com/v1beta1/projects/<项目 ID>/locations/global`），脚本据此按 Agent Platform 的方式创建 Google 的客户端。中转站填中转站给出的地址 |
-| `model` | 模型名 |
+| `protocol` | `gemini-interactions`（Google 的 Interactions API，AI Studio 与 Agent Platform 都提供）、`openai-responses`（OpenAI Responses API 或兼容的中转站）、`anthropic`（Anthropic Messages API 或兼容的中转站）、`antigravity-cli`（本机的 Antigravity CLI，即 `agy`）。脚本经三家的官方 SDK（google-genai、openai、anthropic）发送前三种协议的请求，经 agy 的非交互模式发送 `antigravity-cli` 协议的请求 |
+| `base_url` | 接口地址，写到 API 版本为止，与官方文档里的地址形式相同；官方地址见示例文件。Agent Platform 的地址含项目 ID 与区域（`https://aiplatform.googleapis.com/v1beta1/projects/<项目 ID>/locations/global`），脚本据此按 Agent Platform 的方式创建 Google 的客户端。中转站填中转站给出的地址；`antigravity-cli` 不填 |
+| `model` | 模型名；`antigravity-cli` 填 `agy models` 列出的模型名，若名称以推理强度结尾则去掉该后缀，并将推理强度填入 `effort`（如 `model` 填 `gemini-4-neon`，`effort` 填 `high`） |
 | `effort` | 推理强度，按各协议的取值填写（如 `medium`、`high`、`xhigh`）；未设置时请求中不传思考参数，由模型取默认值。示例配置中 Gemini 接口设为 `high`，调用者按任务的推理需求，通过两个脚本的 `--effort` 调高或调低；GPT 接口设为 `xhigh`：经实测，GPT 在 `high` 下回答开放题时常以一串待追问的问题收尾，在 `xhigh` 下给出自己的判断 |
-| `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径 |
+| `api_key` 或 `api_key_file` | 密钥，或存放密钥的文件路径；`antigravity-cli` 不填，agy 使用它自己登录的账号 |
 | `credentials_file` | 仅 `gemini-interactions`：OAuth 凭据文件（authorized_user 格式的 JSON）的路径，用来代替密钥。Agent Platform 的 Interactions API 只接受 OAuth，生成这个文件的做法见 README |
 | `cache_ttl` | 仅 Anthropic 协议：`5m` 或 `1h`，见“多次调用之间的缓存”一节 |
 | `max_tokens` | 可选，输出上限（含思考）。Anthropic 协议默认 64000；`gemini-interactions` 默认 1048576，即 Gemini 4 接受的最大值 |
 | `search` | 可选，默认为 `true`，表示该接口支持服务商自带的联网搜索。对 `search` 为 `true` 的接口，脚本只在需要联网搜索的轮次声明搜索工具（Gemini 另声明读取网页的 `url_context`），读者测试的各轮不声明，以避免部分中转站在 Responses API 请求中声明工具时丢弃 `text.format`、导致回答不再按 JSON schema 生成。仅 Claude 例外，脚本在每一轮都为其声明搜索工具，并在无需联网搜索的轮次通过 `tool_choice` 禁止调用，以保持同一对话内的工具列表不变，避免此前的思考块因工具列表变化而失效。中转站不执行搜索、而将搜索作为待客户端执行的工具调用返回时，须设为 `false`；脚本收到此类返回时会报错，并提示将该项设为 `false` |
-| `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量 |
+| `proxy` | 可选，HTTP 代理地址；未设置则直连，不读取系统的代理环境变量；对 `antigravity-cli`，该项仅用于解析回答中的 Google 跳转链接，agy 自身的网络连接遵循 agy 的设置 |
 
-所有请求都以流式发送：中转站的网关可能在约两分钟内没有收到数据时断开连接，而非流式请求要等模型生成完毕才返回第一个字节。Gemini 以后台模式（`background: true`）调用：回答超过 Google 每次请求的生成上限时，由 Google 在服务端继续生成。连接中断，或者 120 秒没有收到任何数据时，脚本按 Interaction 的 ID 另开一条连接，从收到的最后一个事件之后继续读取，不另发一次请求；连续 6 次连接都没有读到新事件时，脚本报错退出，并在报错信息中输出该 Interaction 的 ID。经实测，模型思考时两个事件之间可能相隔数分钟，但在此期间 Google 每隔几秒仍会发送数据，正常的连接不会因 120 秒无数据而断开。
+使用 `antigravity-cli` 接口前，先在终端里运行一次 `agy` 完成登录。脚本仅使用 agy 文档中的参数调用 agy 的非交互模式，不读取 agy 的登录凭据；在 Windows 上以 `CREATE_NO_WINDOW` 标志启动 agy，使系统即使在调用脚本的进程没有控制台时，也不会为 agy 打开终端窗口。由于 agy 的输入只接受文本，脚本每轮会在系统临时目录下新建工作目录，将本轮待发送的二进制文件复制到该目录，并在消息中提供文件的绝对路径，由模型使用 `view_file` 打开。agy 会将工作目录所在的整个 git 仓库当作工作区，使模型能够读取仓库内的任意文件；因此当该工作目录位于 git 仓库内时，脚本报错退出。
+
+经三家官方 SDK 发起的请求均以流式发送：中转站的网关可能在约两分钟内没有收到数据时断开连接，而非流式请求要等模型生成完毕才返回第一个字节。Gemini 以后台模式（`background: true`）调用：回答超过 Google 每次请求的生成上限时，由 Google 在服务端继续生成。连接中断，或者 120 秒没有收到任何数据时，脚本按 Interaction 的 ID 另开一条连接，从收到的最后一个事件之后继续读取，不另发一次请求；连续 6 次连接都没有读到新事件时，脚本报错退出，并在报错信息中输出该 Interaction 的 ID。经实测，模型思考时两个事件之间可能相隔数分钟，但在此期间 Google 每隔几秒仍会发送数据，正常的连接不会因 120 秒无数据而断开。
 
 两个脚本依赖三家的官方 SDK，开头按 PEP 723 声明了依赖：用 `uv run` 运行时，uv 自动准备依赖；直接用 `python` 运行时，先执行 `pip install anthropic openai google-genai`。
 
 ## 资源
 
 - `scripts/reader_test.py` 包含材料切分（`split`）、三种模式执行（`run`）与结果汇总（`report`）。每一步调用读者模型时，脚本按调用结果分别处理：
-  - 连接中断、网关返回 408、429、5xx，或响应流在结束事件之前中断时，等待后重发同一请求，间隔从 10 秒起逐次加倍，至多五次，仍失败则结束运行；若 Gemini 的后台 Interaction 已经建立，连接中断、响应流在结束事件之前中断或 120 秒未收到数据时，脚本按“配置”一节末尾所述另开连接继续读取（连接未读到新事件时，按同样的间隔等待后再连），不重发请求。遇到其他 HTTP 错误（如 400、403）时，脚本直接结束运行并打印上游返回的错误内容；因无法校验签名或加密内容返回的 400、以及 Gemini 续接 Interaction 返回的 404，按“对话的保存与回放”一节处理。回答在输出上限处中断（多半是模型的思考占满了输出上限）时，由于重发同一请求通常仍会在同一位置中断，脚本也直接结束运行，并提示调低推理强度。
-  - 脚本在每一轮请求中都附上该轮回答的 JSON schema，由接口在生成时约束输出格式（Claude 的 `output_config.format`、Responses API 的 `text.format`、Gemini 的 `response_format`）。若回答不是合法的 JSON，或与 schema 不符（如接口未执行 schema），脚本不重发，直接报错退出并打印回答的开头部分。
+  - 连接中断、网关返回 408、429、5xx，或响应流在结束事件之前中断时，等待后重发同一请求，间隔从 10 秒起逐次加倍，至多五次，仍失败则结束运行；若 Gemini 的后台 Interaction 已经建立，连接中断、响应流在结束事件之前中断或 120 秒未收到数据时，脚本按“配置”一节末尾所述另开连接继续读取（连接未读到新事件时，按同样的间隔等待后再连），不重发请求。遇到其他 HTTP 错误（如 400、403）时，脚本直接结束运行并打印上游返回的错误内容；因无法校验签名或加密内容返回的 400、以及 Gemini 续接 Interaction 返回的 404，按“对话的保存与回放”一节处理。回答在输出上限处中断（多半是模型的思考占满了输出上限）时，由于重发同一请求通常仍会在同一位置中断，脚本也直接结束运行，并提示调低推理强度。agy 运行失败时，脚本按这次运行是否已经接收本轮消息分别处理。尚未接收时，对话没有变化：agy 启动时联网检查账号失败的，脚本按同样的间隔重发；出现其他错误（如模型名无效）时，脚本直接结束运行并打印 agy 的报错信息。已经接收后失败时（agy 请求模型时已自行重试），本轮消息及可能已生成的部分回答已经留在 agy 的对话中：若本轮为续接对话，脚本按同样的间隔在同一对话中重发，对话中因此会出现重复的本轮消息；若本轮为新建对话，脚本按同样的间隔另建对话重发。
+  - 脚本在每一轮请求中都附上该轮回答的 JSON schema，由接口在生成时约束输出格式（Claude 的 `output_config.format`、Responses API 的 `text.format`、Gemini 的 `response_format`）；agy 则由模型调用 `finish` 工具提交符合 schema 的回答。若回答不是合法的 JSON，或与 schema 不符（如接口未执行 schema），脚本不重发，直接报错退出并打印回答的开头部分。
   - Claude 读者的请求被 Anthropic 的安全分类器拒答时，脚本不重发，也不自行修改请求。被拒的步骤记为 `refusal` 并注明类别，该轮不写入对话记录；运行停在该步，已完成的步骤照常保存，随后脚本报错退出，打印拒答类别与三种可选的修改方式。Anthropic 文档指出，将被拒的请求原样重发给同一模型通常仍会被拒，建议换用其他模型重试；是否修改、采用哪一种修改后重新运行，由执行测试的助手决定。三种修改方式为：类别为 `reasoning_extraction` 时，在人设中如实交代待测文字的作者身份（见“步骤”一节第 3 步）；传入 `--effort default` 去掉思考参数（`thinking` 与 `effort`）；或换用其他模型族的模型担任该读者。经实测，以 `cyber` 或 `reasoning_extraction` 类别被拒的请求，去掉思考参数后均可通过。
   - GPT 以拒答代替回答时，脚本不重发，报错退出并打印拒答原文。
 
   脚本记录每次调用的 token 用量，并在汇总时打印合计值。
-- `scripts/consult.py` 仅有 `ask` 一个子命令，用于发送消息（对话不存在时创建新对话，已存在时续接对话），可执行征询意见、文风审读与向读者测试中的读者继续提问，用法见“文风审读”与“征询意见”两节。新对话的 `--endpoint` 默认为 `gemini`。Google 在搜索引用中给出的是短期有效的跳转链接，脚本在保存回复前将其解析为目标网址。附件复制到 `--out` 目录下的 `consult_attachments/`，按内容哈希值分目录存放并保留原文件名，后续各轮均发送该固定副本。Claude 拒答或回答在输出上限处中断时，脚本不将该轮写入对话记录，直接报错退出并提示可选的修改方式。
-- 两个脚本发送文件时，无论扩展名是什么，内容能按 UTF-8 解码的文件（含 SVG 等以文本保存的图片）一律作为消息文本发送，三家模型均可读取。不能按 UTF-8 解码的文件按扩展名判断 MIME 类型：图片、音频、视频与 PDF 按各接口规定的内容块内联发送，其他类型的文件作为文档块内联发送；无法从扩展名判断 MIME 类型时，脚本直接报错。Anthropic 接口仅接受图片与 PDF，传入其他需内联发送的文件时脚本直接报错；另外两家接口不支持的文件类型由上游接口报错。
+- `scripts/consult.py` 仅有 `ask` 一个子命令，用于发送消息（对话不存在时创建新对话，已存在时续接对话），可执行征询意见、文风审读与向读者测试中的读者继续提问，用法见“文风审读”与“征询意见”两节。新对话的 `--endpoint` 默认为 `gemini`。Google 在搜索引用中给出的是短期有效的跳转链接，agy 则将这类链接直接输出在回答正文中，脚本在保存回复前将两处的链接均解析为目标网址。附件复制到 `--out` 目录下的 `consult_attachments/`，按内容哈希值分目录存放并保留原文件名，后续各轮均发送该固定副本。Claude 拒答或回答在输出上限处中断时，脚本不将该轮写入对话记录，直接报错退出并提示可选的修改方式。
+- 两个脚本发送文件时，无论扩展名是什么，内容能按 UTF-8 解码的文件（含 SVG 等以文本保存的图片）一律作为消息文本发送，三家模型均可读取。不能按 UTF-8 解码的文件按扩展名判断 MIME 类型：图片、音频、视频与 PDF 按各接口规定的内容块内联发送，其他类型的文件作为文档块内联发送；无法从扩展名判断 MIME 类型时，脚本直接报错。Anthropic 接口仅接受图片与 PDF，传入其他需内联发送的文件时脚本直接报错；另外两家接口不支持的文件类型由上游接口报错。发给 agy 时，脚本会将不能按 UTF-8 解码的文件复制到该轮的工作目录，由模型使用 `view_file` 打开（详见“配置”一节）。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型默认收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
-- `scripts/endpoints.py` 负责读取配置文件；`scripts/models.py` 负责保存与回放对话；`scripts/streams.py` 负责经三家官方 SDK 发起流式调用。
+- `scripts/endpoints.py` 负责读取配置文件；`scripts/models.py` 负责保存与回放对话；`scripts/streams.py` 负责经三家官方 SDK 发起流式调用；`scripts/agy.py` 负责以非交互模式运行 agy。
 - `scripts/google_oauth.py`：为 Agent Platform 的 Interactions API 生成 OAuth 凭据，浏览器授权由 Google 的 google-auth-oauthlib 完成，用 `uv run` 运行，步骤见 README。
-- `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`、`scripts/test_models.py`、`scripts/test_streams.py` 为回归测试脚本。在 `scripts` 目录下，使用技能目录内 `.venv` 中的 Python 运行 `python -m unittest test_reader_test test_consult test_endpoints test_models test_streams`。
-- `pyproject.toml`：Pyright 类型检查的配置（standard 模式）。类型检查与回归测试都使用技能目录下的 `.venv`：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib`。
+- `scripts/test_reader_test.py`、`scripts/test_consult.py`、`scripts/test_endpoints.py`、`scripts/test_models.py`、`scripts/test_streams.py`、`scripts/test_agy.py` 为回归测试脚本。在 `scripts` 目录下，使用技能目录内 `.venv` 中的 Python 运行 `python -m unittest test_reader_test test_consult test_endpoints test_models test_streams test_agy`。
+- `pyproject.toml`：Pyright 类型检查的配置（strict 模式）。类型检查与回归测试都使用技能目录下的 `.venv`：`uv venv --python 3.15 .venv`，再 `uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib`。

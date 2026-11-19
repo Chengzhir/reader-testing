@@ -10,7 +10,7 @@
 
 ## 安装
 
-把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。读者测试、文风审读与征询意见的脚本需要 Python 3.15 或更新的版本（脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式），经 Anthropic、OpenAI 与 Google 的官方 SDK（`anthropic`、`openai` 与 `google-genai`）调用模型。脚本开头按 PEP 723 声明了依赖，用 `uv run` 运行时 uv 自动准备依赖环境；不用 uv 时，先执行 `pip install anthropic openai google-genai`。生成 OAuth 凭据的 `google_oauth.py` 另需 Google 的 google-auth-oauthlib，见“配置模型接口”一节。
+把整个目录放进客户端的技能目录，例如 `~/.claude/skills/reader-testing` 或 `~/.qoder/skills/reader-testing`。读者测试、文风审读与征询意见的脚本需要 Python 3.15 或更新的版本（脚本读写文件时不指定编码，依赖 3.15 默认启用的 UTF-8 模式），经 Anthropic、OpenAI 与 Google 的官方 SDK（`anthropic`、`openai` 与 `google-genai`）或本机的 Antigravity CLI（`agy`）调用模型。脚本开头按 PEP 723 声明了依赖，用 `uv run` 运行时 uv 自动准备依赖环境；不用 uv 时，先执行 `pip install anthropic openai google-genai`。生成 OAuth 凭据的 `google_oauth.py` 另需 Google 的 google-auth-oauthlib，见“配置模型接口”一节。
 
 ## 配置模型接口
 
@@ -19,6 +19,7 @@
 - 使用官方接口时，`base_url` 用示例文件里的地址，`api_key` 填在对应平台（Google AI Studio、Claude Console 或 OpenAI Platform）申请的密钥。
 - 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`base_url` 里的 `your-project-id` 换成自己的项目 ID。Agent Platform 的 Interactions API 只接受 OAuth：`protocol` 填 `gemini-interactions` 时，`credentials_file` 填存放 OAuth 凭据的文件路径，凭据按下一段的步骤生成。
 - 使用中转站时，`protocol` 选中转站支持的协议（多数中转站支持 `openai-responses` 或 `anthropic`），`base_url` 填中转站给出的地址，`model` 填中转站上的模型名。中转站不执行服务商自己的联网搜索时，在条目里加 `"search": false`。
+- 使用本机的 Antigravity CLI（`agy`）时，`protocol` 填 `antigravity-cli`，不填 `base_url` 与密钥；先在终端中运行一次 `agy` 完成登录，脚本使用 `agy` 已登录的账号。`model` 填 `agy models` 列出的模型名，若名称以推理强度结尾则去掉该后缀，并将推理强度填入 `effort`。
 - 所在网络无法访问某个接口时，在这个接口的条目里填写 `proxy`。
 
 密钥可以直接写在 `api_key`，也可以放在单独的文件里，用 `api_key_file` 指向它。`reader-testing.json` 已列入 `.gitignore`，不要公开或分发这个文件。
@@ -45,7 +46,7 @@ uv pip install --python .venv anthropic openai google-genai google-auth-oauthlib
 再在 `scripts` 目录下用这个环境的 Python 运行回归测试（Windows 上把 `../.venv/bin/python` 换成 `..\.venv\Scripts\python`）：
 
 ```bash
-../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints test_models test_streams
+../.venv/bin/python -m unittest test_reader_test test_consult test_endpoints test_models test_streams test_agy
 ```
 
 修改脚本后，在技能目录下运行 `uvx basedpyright` 或 `pyright` 执行类型检查，配置文件为 `pyproject.toml`。

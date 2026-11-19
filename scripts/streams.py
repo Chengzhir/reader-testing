@@ -63,7 +63,7 @@ class Truncated(RuntimeError):
 
 
 class Gone(Exception):
-    """The previous interaction a request continues is no longer at Google."""
+    """The state a request continues from is no longer kept: an interaction at Google, a conversation in agy."""
 
 
 class Unverified(RuntimeError):
@@ -311,7 +311,7 @@ def _client(protocol: str, base_url: str, key: str, credentials_file: str, proxy
 
 
 def _sdk(entry: Entry, timeout: float) -> Any:
-    return _client(entry["protocol"], entry["base_url"], entry.get("api_key", ""), entry.get("credentials_file", ""), entry.get("proxy", ""), timeout)
+    return _client(entry["protocol"], entry.get("base_url", ""), entry.get("api_key", ""), entry.get("credentials_file", ""), entry.get("proxy", ""), timeout)
 
 
 def _create(method: Callable[..., Any], body: Body) -> Any:
@@ -355,7 +355,7 @@ def _interaction_events(entry: Entry, body: Body, on_start: Callable[[str], None
                 if interaction_id is None and data.get("event_type") == "interaction.created" and isinstance(created := interaction.get("id"), str):
                     interaction_id = created
                     if on_start:
-                        on_start(created)
+                        on_start(f"interaction {created}")
                 if isinstance(mark := data.get("event_id"), str):
                     after, unmarked = mark, []
                 else:
@@ -408,8 +408,14 @@ SDK_ERRORS = (anthropic.AnthropicError, openai.OpenAIError, GeminiNextGenAPIClie
 
 
 def stream(entry: Entry, body: Body, on_start: Callable[[str], None] | None = None) -> Reply:
-    """One request; on_start receives the id of a background interaction as soon as Google has created it."""
-    reply = _streamed(entry, body, on_start)
+    """One request; on_start is told of a background interaction, by its id, as soon as Google has created it."""
+    try:
+        reply = _streamed(entry, body, on_start)
+    except Gone as e:
+        # Only an interaction the request went on from can be gone; a 404 otherwise is a wrong model or address.
+        if "previous_interaction_id" not in body:
+            raise RuntimeError(str(e)) from None
+        raise
     if not reply.text and not reply.refusal and not reply.paused:
         where = f"（Interaction {reply.interaction_id}）" if reply.interaction_id else ""
         # Gemini may call search although the request offers no tools; the interaction then completes on that call.
@@ -429,6 +435,8 @@ def _streamed(entry: Entry, body: Body, on_start: Callable[[str], None] | None) 
                 return _read_anthropic(_sdk_events(entry, body))
             case "openai-responses":
                 return _read_responses(_sdk_events(entry, body))
+            case "antigravity-cli":
+                raise ValueError("agy 的轮次由 agy.run 发送")
     except SDK_ERRORS as e:
         raise _failure(e) from None
     except RefreshError as e:

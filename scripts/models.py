@@ -2,13 +2,13 @@
 
 A conversation is a system instruction and a list of turns. Each turn the model answered keeps, beside its text and its
 readable thinking, the model's own output as the endpoint returned it: Claude's content blocks (thinking with its
-signature), the Responses API's output items (encrypted reasoning, search calls, messages), or Gemini's interaction id.
-The endpoint that produced a turn gets that output back with later requests, whatever model, instruction or search
-setting they use, and decides itself what of it the model reads; Gemini goes on from the latest interaction of the
-endpoint. Turns from another endpoint, and turns whose signature or encrypted content the endpoint rejected, go with
-their readable thinking before the answer: in an unsigned thinking block for Claude (or without the thinking block if
-the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, and as an unsigned thought step
-for Gemini.
+signature), the Responses API's output items (encrypted reasoning, search calls, messages), Gemini's interaction id,
+or the conversation agy keeps. The endpoint that produced a turn gets that output back with later requests, whatever
+model, instruction or search setting they use, and decides itself what of it the model reads; Gemini goes on from the
+latest interaction of the endpoint, and agy from the conversation of its latest answer. Turns from another endpoint, and turns whose signature or encrypted content the endpoint
+rejected, go with their readable thinking before the answer: in an unsigned thinking block for Claude (or without the
+thinking block if the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, as an unsigned
+thought step for Gemini, and in a transcript ahead of the turn for agy, whose input takes text only.
 """
 import base64
 import json
@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
+import agy
 import streams
-from endpoints import Entry, WireProtocol
+from endpoints import ApiProtocol, Entry
 from streams import Body, Citation, Reply, Usage
 
 
@@ -128,7 +129,7 @@ def _segments(turn: Turn) -> list[Segment]:
 AUDIO_FORMATS = {"mpeg": "mp3", "x-wav": "wav"}
 
 
-def part(piece: Piece, protocol: WireProtocol, role: str = "user") -> Body:
+def part(piece: Piece, protocol: ApiProtocol, role: str = "user") -> Body:
     """A piece of a message as the protocol's content part: text, or a file inline in base64 by its MIME type. A file
     whose bytes are UTF-8 text goes as text, which every model reads, whatever MIME type its extension gives; Google's
     Interactions take no plain-text document."""
@@ -177,7 +178,7 @@ def merged(segments: Iterable[Segment]) -> list[Segment]:
     return out
 
 
-def search_tools(protocol: WireProtocol) -> list[Body]:
+def search_tools(protocol: ApiProtocol) -> list[Body]:
     match protocol:
         case "gemini-interactions":
             # url_context reads the pages the model names or finds; Google pairs it with search.
@@ -189,13 +190,14 @@ def search_tools(protocol: WireProtocol) -> list[Body]:
 
 
 def origin(entry: Entry) -> Origin:
-    return {"protocol": entry["protocol"], "base_url": entry["base_url"], "model": entry["model"]}
+    return {"protocol": entry["protocol"], "base_url": entry.get("base_url", ""), "model": entry["model"]}
 
 
 def _same_endpoint(turn: Turn, entry: Entry) -> bool:
-    """Whether the answer came from the endpoint the request goes to, which reads its output unless it has rejected it."""
+    """Whether the answer came from the endpoint the request goes to, which reads its output unless it has rejected it.
+    Every agy entry is the one agy on this machine."""
     made = turn.get("origin")
-    return made is not None and made["protocol"] == entry["protocol"] and made["base_url"] == entry["base_url"] and not turn.get("as_text")
+    return made is not None and made["protocol"] == entry["protocol"] and made["base_url"] == entry.get("base_url", "") and not turn.get("as_text")
 
 
 def _as_text(turn: Turn) -> str:
@@ -281,6 +283,71 @@ def _interactions_steps(turn: Turn) -> list[Body]:
     return [*thought, {"type": "model_output", "content": [part(turn["text"], "gemini-interactions")]}]
 
 
+# What leads a message to agy that carries earlier turns or added instructions: the earlier turns of a new
+# conversation, or the turns after the latest answer of a continued one; how to answer; the added instructions.
+AGY_EARLIER = "<history> 中是此前的对话记录，仅作背景；"
+AGY_LATER = "<history> 中补充了你上一次回答之后的对话记录，仅作背景；"
+AGY_ANSWER = "请只针对 <current_turn> 中的内容作答，不要在回答中使用这些标签。"
+AGY_ADDED = "<additional_instructions> 中是自本轮起生效的追加指令，请一并遵循"
+
+
+def _agy_pieces(turn: Turn) -> list[agy.Piece]:
+    """A user turn for agy: text, with a file of UTF-8 text as its text and any other file as the file to open."""
+    out: list[agy.Piece] = []
+    for piece, _ in _segments(turn):
+        if isinstance(piece, str):
+            out.append(piece)
+        elif (text := _utf8(Path(piece.path).read_bytes())) is not None:
+            out.append(text)
+        else:
+            out.append(Path(piece.path))
+    return out
+
+
+def _agy_message(history: Sequence[Turn], current: Turn, added: str, later: bool) -> list[agy.Piece]:
+    """The turn as agy reads it: as it is, or after the earlier turns and the added instruction it must go with."""
+    if not history and not added:
+        return _agy_pieces(current)
+    if history:
+        lead = f"{AGY_LATER if later else AGY_EARLIER}{AGY_ANSWER}\n" + (f"{AGY_ADDED}。\n" if added else "")
+    else:
+        lead = f"{AGY_ADDED}；{AGY_ANSWER}\n"
+    out: list[agy.Piece] = [lead, "\n"]
+    if history:
+        out.append("<history>\n")
+        for n, turn in enumerate(history):
+            if turn["role"] == "user":
+                out += [f'<turn index="{n // 2 + 1}">\n<user>\n', *_agy_pieces(turn), "\n</user>\n"]
+            else:
+                thinking = f"<thinking>\n{thought}\n</thinking>\n" if (thought := turn.get("thinking")) else ""
+                out.append(f"<your_response>\n{thinking}{turn['text']}\n</your_response>\n</turn>\n")
+        out.append("</history>\n\n")
+    if added:
+        out.append(f"<additional_instructions>\n{added}\n</additional_instructions>\n\n")
+    return [*out, "<current_turn>\n", *_agy_pieces(current), "\n</current_turn>"]
+
+
+def agy_request(entry: Entry, conv: Conversation, search: bool, schema: Body | None) -> agy.Request:
+    """The last user turn for agy. It goes on in the conversation of the endpoint's latest answer, with the turns after
+    that answer, and the instructions they add, as text before it; with no such answer, a new conversation takes every
+    instruction as its own and all earlier turns as text. A conversation keeps the tools it was created with, so a new
+    one gets search whenever the endpoint can search, and finish when its first turn asks for a schema; a turn that
+    needs a tool its conversation lacks is an error, since a new conversation in its place would not have what the
+    provider has cached of the old one."""
+    searchable = entry.get("search", True)
+    *earlier, current = conv.turns
+    answers = [i for i, t in enumerate(earlier) if t["role"] == "assistant" and _same_endpoint(t, entry) and t.get("raw")]
+    if not answers:
+        return agy.Request(None, _instructions(conv), agy.tools(searchable, schema is not None), _agy_message(earlier, current, "", later=False), schema)
+    held: dict[str, Any] = (earlier[answers[-1]].get("raw") or [{}])[0]
+    if missing := [tool for tool in agy.tools(search and searchable, schema is not None) if tool not in held["tools"]]:
+        raise RuntimeError(f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {held['conversation_id']} 创建时未启用上述工具；"
+                           "agy 对话的工具在创建时确定，请新建对话重新开始。")
+    later = earlier[answers[-1] + 1:]
+    added = "\n\n".join(s for t in [*later, current] if t["role"] == "user" and (s := t.get("system", "")))
+    return agy.Request(held["conversation_id"], "", tuple(held["tools"]), _agy_message(later, current, added, later=True), schema)
+
+
 def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool = True, continuing: Reply | None = None,
          schema: Body | None = None) -> Body:
     """The request for the conversation's last user turn. Search tools go with a turn that may search. Claude is offered
@@ -289,7 +356,7 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
     turns put them (the last turn of a run). continuing is a paused answer to go on with (Claude). schema, a JSON schema,
     constrains the answer."""
     model, protocol = entry["model"], entry["protocol"]
-    tools = search_tools(protocol) if entry.get("search", True) and (search or protocol == "anthropic") else None
+    tools = search_tools(protocol) if protocol != "antigravity-cli" and entry.get("search", True) and (search or protocol == "anthropic") else None
     off = tools is not None and not search
     match protocol:
         case "anthropic":
@@ -329,6 +396,8 @@ def body(entry: Entry, conv: Conversation, effort: str | None, search: bool, adv
                 out["previous_interaction_id"] = previous
             if schema:
                 out["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
+        case "antigravity-cli":
+            raise ValueError("agy 的轮次由 agy_request 构造")
     if tools:
         out["tools"] = tools
     return out
@@ -344,15 +413,15 @@ def mismatch(value: Any, schema: Body, where: str = "$") -> str | None:
     if isinstance(kinds, str):
         kinds = [kinds]
     if kinds and not any(_is(value, kind) for kind in kinds):
-        return f"{where} 应为 {'或'.join(kinds)}"
+        return f"{where} 应为 {' 或 '.join(kinds)}"
     match value:
         case dict():
             fields = cast(dict[str, Any], value)
             properties: dict[str, Body] = schema.get("properties", {})
             if missing := [name for name in schema.get("required", []) if name not in fields]:
-                return f"{where} 缺少 {'、'.join(missing)}"
+                return f"{where} 缺少字段 {'、'.join(missing)}"
             if schema.get("additionalProperties") is False and (extra := [name for name in fields if name not in properties]):
-                return f"{where} 多出 {'、'.join(extra)}"
+                return f"{where} 多出字段 {'、'.join(extra)}"
             return next((m for name, item in fields.items() if name in properties and (m := mismatch(item, properties[name], f"{where}.{name}"))), None)
         case list() if "items" in schema:
             return next((m for i, item in enumerate(cast(list[Any], value)) if (m := mismatch(item, schema["items"], f"{where}[{i}]"))), None)
@@ -383,30 +452,29 @@ def _conforming(reply: Reply, schema: Body) -> None:
     schema does not give such an answer, so the error names the cause and is not sent again."""
     try:
         problem = mismatch(json.loads(reply.text), schema)
+        failure = f"回答不符合请求中的 JSON schema：{problem}" if problem else ""
     except json.JSONDecodeError as e:
-        problem = f"不是合法的 JSON（第 {e.pos} 个字符处：{e.msg}）"
-    if problem:
-        raise RuntimeError(f"回答不符合请求里的 JSON schema：{problem}。接口可能没有执行 schema，回答开头：{reply.text[:200]!r}")
+        failure = f"回答不是合法的 JSON（第 {e.pos} 个字符处：{e.msg}）"
+    if failure:
+        raise RuntimeError(f"{failure}。接口可能未执行 schema；回答开头：{reply.text[:200]!r}")
 
 
 def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = False, advance: bool = True, schema: Body | None = None,
          on_start: Callable[[str], None] | None = None, on_retry: Callable[[int, Exception], None] | None = None) -> Reply:
     """Answers the conversation's last user turn, in JSON that conforms to schema when one is given. Failures a later
     attempt can get past are sent again after BACKOFF; a paused search turn is continued. Once per call, an interaction
-    Google no longer keeps, or a part of an earlier turn the endpoint cannot verify, sends the turns concerned as text,
-    as the conversation sends them from then on. The answer is not added to the conversation: answered() does that."""
+    Google no longer keeps or a conversation agy no longer has, or a part of an earlier turn the endpoint cannot verify,
+    sends the turns concerned as text, as the conversation sends them from then on. The answer is not added to the conversation: answered() does that."""
     reply: Reply | None = None
     rebuilt = False
     for _ in range(PAUSES + 1):
         attempt = 0
         while True:
-            request = body(entry, conv, effort, search, advance, reply if reply and reply.paused else None, schema)
             try:
-                part_reply = streams.stream(entry, request, on_start)
+                part_reply = _attempt(entry, conv, effort, search, advance, reply if reply and reply.paused else None, schema, on_start)
                 break
             except streams.Gone as e:
-                # Only an interaction the request went on from can be gone; a 404 otherwise is a wrong model or address.
-                if rebuilt or "previous_interaction_id" not in request:
+                if rebuilt:
                     raise RuntimeError(str(e)) from None
                 _send_as_text(conv, entry, None)
                 rebuilt = True
@@ -432,6 +500,13 @@ def send(entry: Entry, conv: Conversation, effort: str | None, search: bool = Fa
     return reply
 
 
+def _attempt(entry: Entry, conv: Conversation, effort: str | None, search: bool, advance: bool, continuing: Reply | None, schema: Body | None,
+             on_start: Callable[[str], None] | None) -> Reply:
+    if entry["protocol"] == "antigravity-cli":
+        return agy.run(entry, agy_request(entry, conv, search, schema), effort, on_start)
+    return streams.stream(entry, body(entry, conv, effort, search, advance, continuing, schema), on_start)
+
+
 def _has_claude_signature(turn: Turn, entry: Entry) -> bool:
     return _same_endpoint(turn, entry) and any(
         (b.get("type") == "thinking" and b.get("signature")) or b.get("type") == "redacted_thinking"
@@ -451,7 +526,7 @@ def _send_as_text(conv: Conversation, entry: Entry, where: int | str | None) -> 
     every answer when a mid-conversation system message shifts message indices): first by stripping signatures into
     unsigned thinking blocks, and if the endpoint rejects unsigned thinking blocks as well, by dropping the thinking
     blocks. A Responses item is verified on its own, so only the answer holding it goes as text. where None on Gemini
-    rebuilds the whole conversation without previous_interaction_id."""
+    rebuilds the whole conversation without previous_interaction_id, and on agy in a new conversation."""
     if entry["protocol"] == "anthropic":
         in_scope = [
             i for i, t in enumerate(conv.turns)

@@ -136,7 +136,7 @@ class StreamTest(unittest.TestCase):
         started: list[str] = []
         with google(interactions) as sdk, mock.patch.object(streams.time, "sleep") as sleep:
             reply = streams.stream(entry("gemini-interactions"), {}, on_start=started.append)
-        self.assertEqual((reply.text, reply.searches, started), ("甲乙丙", 1, ["ix"]))
+        self.assertEqual((reply.text, reply.searches, started), ("甲乙丙", 1, ["interaction ix"]))
         self.assertEqual((interactions.creates, interactions.gets), (1, [("ix", "e1"), ("ix", "e2"), ("ix", "e2"), ("ix", "e2")]))
         self.assertEqual([c.args for c in sleep.call_args_list], [(streams.BACKOFF[0],)])
         self.assertEqual(sdk.call_args.args[1], streams.INTERACTION_IDLE)
@@ -161,6 +161,13 @@ class StreamTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "拒绝回答：不能") as caught:
             read("openai-responses", {"type": "response.refusal.delta", "output_index": 0, "content_index": 0, "delta": "不能"}, ENDINGS["openai-responses"])
         self.assertNotIsInstance(caught.exception, streams.Retryable)
+
+    def test_a_404_is_a_gone_interaction_only_when_the_request_went_on_from_one(self) -> None:
+        class NotFound(streams.GeminiNextGenAPIClientError):
+            status_code = 404
+        for body, kind in (({"previous_interaction_id": "i1"}, streams.Gone), ({}, RuntimeError)):
+            with google(Interactions(NotFound("not found"))), self.assertRaises(kind):
+                streams.stream(entry("gemini-interactions"), body)
 
     def test_a_token_request_whose_connection_failed_is_retryable(self) -> None:
         with google(Interactions(streams.TransportError("EOF occurred in violation of protocol"))), self.assertRaisesRegex(streams.Retryable, "TransportError: EOF"):
