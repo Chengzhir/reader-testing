@@ -4,7 +4,7 @@
       "protocol": "gemini-interactions",
       "base_url": "https://generativelanguage.googleapis.com/v1beta",
       "model": "gemini-4-neon",
-      "effort": "medium",
+      "effort": "high",
       "api_key_file": "~/.config/reader-testing/gemini.key",
       "proxy": ""
     },
