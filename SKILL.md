@@ -244,7 +244,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
 
 ## 配置
 
-两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口，另设一个经本机 `agy` 调用模型的 `agy` 接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-neon，加 `--model gemini-4-carbon` 改用 carbon：
+两个脚本从 JSON 配置文件读取模型接口配置，依次查找 `--config` 指定的文件、当前目录下的 `reader-testing.json` 与技能目录下的 `reader-testing.json`。复制技能目录里的 `reader-testing.example.json` 为 `reader-testing.json` 后填写。`endpoints` 下每个键是一个接口名，供 `--endpoint` 使用；`consult.py` 新建对话未指定 `--endpoint` 时，默认使用 `endpoints` 中排在第一位的接口。示例配置按模型族设了 `gemini`、`claude`、`gpt` 三个接口，另设一个经本机 `agy` 调用模型的 `agy` 接口；条目里的 `model` 是这个接口默认使用的模型，同一接口上的其他模型用 `--model` 临时换用，例如 `gemini` 接口默认用 gemini-4-neon，加 `--model gemini-4-carbon` 改用 carbon：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -274,7 +274,7 @@ Claude 仅在显式设置断点（`cache_control`）处写入缓存。写入缓�
   - GPT 以拒答代替回答时，脚本不重发，报错退出并打印拒答原文。
 
   脚本记录每次调用的 token 用量，并在汇总时打印合计值。
-- `scripts/consult.py` 仅有 `ask` 一个子命令，用于发送消息（对话不存在时创建新对话，已存在时续接对话），可执行征询意见、文风审读与向读者测试中的读者继续提问，用法见“文风审读”与“征询意见”两节。新对话的 `--endpoint` 默认为 `gemini`。Google 在搜索引用中给出的是短期有效的跳转链接，agy 则将这类链接直接输出在回答正文中，脚本在保存回复前将两处的链接均解析为目标网址。附件复制到 `--out` 目录下的 `consult_attachments/`，按内容哈希值分目录存放并保留原文件名，后续各轮均发送该固定副本。Claude 拒答或回答在输出上限处中断时，脚本不将该轮写入对话记录，直接报错退出并提示可选的修改方式。
+- `scripts/consult.py` 仅有 `ask` 一个子命令，用于发送消息（对话不存在时创建新对话，已存在时续接对话），可执行征询意见、文风审读与向读者测试中的读者继续提问，用法见“文风审读”与“征询意见”两节。新对话未指定 `--endpoint` 时，默认使用配置文件 `endpoints` 中的第一个接口。Google 在搜索引用中给出的是短期有效的跳转链接，agy 则将这类链接直接输出在回答正文中，脚本在保存回复前将两处的链接均解析为目标网址。附件复制到 `--out` 目录下的 `consult_attachments/`，按内容哈希值分目录存放并保留原文件名，后续各轮均发送该固定副本。Claude 拒答或回答在输出上限处中断时，脚本不将该轮写入对话记录，直接报错退出并提示可选的修改方式。
 - 两个脚本发送文件时，无论扩展名是什么，内容能按 UTF-8 解码的文件（含 SVG 等以文本保存的图片）一律作为消息文本发送，三家模型均可读取。不能按 UTF-8 解码的文件按扩展名判断 MIME 类型：图片、音频、视频与 PDF 按各接口规定的内容块内联发送，其他类型的文件作为文档块内联发送；无法从扩展名判断 MIME 类型时，脚本直接报错。Anthropic 接口仅接受图片与 PDF，传入其他需内联发送的文件时脚本直接报错；另外两家接口不支持的文件类型由上游接口报错。发给 agy 时，脚本会将不能按 UTF-8 解码的文件复制到该轮的工作目录，由模型使用 `view_file` 打开（详见“配置”一节）。
 - `rules/style.md` 是文风审读使用的写作规则，`rules/consult.md` 是被征询的模型默认收到的系统指令。使用者可以按自己的要求修改这两份文件，或者通过命令行参数换用其他文件。
 - `scripts/endpoints.py` 负责读取配置文件；`scripts/models.py` 负责保存与回放对话；`scripts/streams.py` 负责经三家官方 SDK 发起流式调用；`scripts/agy.py` 负责以非交互模式运行 agy。

@@ -138,7 +138,7 @@ def main() -> None:
     )
     ask.add_argument(
         "--endpoint",
-        help="配置文件 endpoints 里的接口名；新对话默认为 gemini，接着对话时默认沿用这个对话的接口",
+        help="配置文件 endpoints 里的接口名；不指定时，新对话用 endpoints 里的第一个接口，接着对话时沿用这个对话的接口",
     )
     ask.add_argument(
         "--model",
@@ -173,10 +173,13 @@ def main() -> None:
     out = Path(a.out)
     conv_path = out / f"conv_{a.name}.json"
     conv = Conversation.load(conv_path) if conv_path.exists() else None
-    name = a.endpoint or (conv.endpoint if conv and conv.endpoint else "gemini")
+    found = endpoints.load(a.config)
+    name = a.endpoint or (
+        conv.endpoint if conv and conv.endpoint else next(iter(found))
+    )
     same = conv is not None and name == conv.endpoint
     entry = endpoints.endpoint(
-        endpoints.load(a.config),
+        found,
         name,
         a.model or (conv.model if conv and same else None),
     )

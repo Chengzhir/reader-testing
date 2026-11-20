@@ -120,7 +120,7 @@ class AskTest(unittest.TestCase):
             contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory()))
         )
         Path("reader-testing.json").write_text(
-            json.dumps({"endpoints": {"gemini": GEMINI, "claude": CLAUDE}})
+            json.dumps({"endpoints": {"google": GEMINI, "claude": CLAUDE}})
         )
         Path("m.md").write_text("问题")
         Path("a.md").write_text("身份")
@@ -147,14 +147,14 @@ class AskTest(unittest.TestCase):
         ):
             consult.main()
 
-    def test_a_new_conversation_takes_its_instructions_in_order_and_the_endpoint_s_effort(
+    def test_a_new_conversation_goes_to_the_config_s_first_endpoint_at_its_effort_and_takes_its_instructions_in_order(
         self,
     ) -> None:
         self.ask("--system", "a.md", "--system", "b.md", "--out", "o", "c", "m.md")
         conv = Conversation.load(Path("o/conv_c.json"))
         self.assertEqual(
             (conv.system, conv.endpoint, conv.model),
-            ("身份\n\n规则", "gemini", "carbon"),
+            ("身份\n\n规则", "google", "carbon"),
         )
         self.assertEqual(
             self.sent[0][:4], ("gemini-interactions", "carbon", "medium", True)
