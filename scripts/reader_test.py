@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.15"
-# dependencies = ["anthropic>=2.8", "openai>=3.51", "google-genai>=3.3"]
+# dependencies = ["anthropic>=2.12", "openai>=3.57", "google-genai>=3.6", "httpx2>=2.16", "google-auth>=2.63"]
 # ///
 """Reader testing: split a material into units, have a model read it as a given person, print what to score.
 
