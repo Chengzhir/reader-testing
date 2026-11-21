@@ -7,6 +7,7 @@ from typing import Any, cast
 from unittest import mock
 
 import agy
+import claude_cli
 import models
 import streams
 from endpoints import ApiProtocol, Entry, WireProtocol
@@ -324,7 +325,7 @@ class AgyTest(unittest.TestCase):
         )
         self.assertTrue(
             text.startswith(
-                f"{models.AGY_LATER}{models.AGY_ANSWER}\n{models.AGY_ADDED}。\n"
+                f"{models.CLI_LATER}{models.CLI_ANSWER}\n{models.CLI_ADDED}。\n"
             )
         )
         self.assertIn(
@@ -349,7 +350,7 @@ class AgyTest(unittest.TestCase):
             (request.conversation, request.instruction, request.tools),
             (None, "规则\n\n追加", ("view_file", "search_web", "finish")),
         )
-        self.assertTrue(self.text(request).startswith(models.AGY_EARLIER))
+        self.assertTrue(self.text(request).startswith(models.CLI_EARLIER))
         self.assertIn(
             "<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>",
             self.text(request),
@@ -395,6 +396,80 @@ class AgyTest(unittest.TestCase):
             ([r.conversation for r in requests], conv.turns[1].get("as_text")),
             (["c1", None], True),
         )
+
+
+class ClaudeCliTest(unittest.TestCase):
+    LOCAL = cast(Entry, {"protocol": "claude-cli", "model": "claude-opus-5-5"})
+    REMOTE = cast(
+        Entry, {"protocol": "claude-cli", "ssh": "devbox", "model": "claude-opus-5-5"}
+    )
+    REMOTE_SONNET = cast(
+        Entry, {"protocol": "claude-cli", "ssh": "devbox", "model": "claude-sonnet-5-5"}
+    )
+
+    def held(self, session: str, base_url: str) -> Turn:
+        return answer(
+            "claude-cli",
+            "克答",
+            base_url=base_url,
+            raw=[{"session_id": session}],
+        )
+
+    def test_same_ssh_host_shares_sessions_while_local_and_other_hosts_do_not(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "规则", [user("q1"), self.held("s1", "ssh://devbox"), user("q2")]
+        )
+        resumed = models.claude_cli_request(
+            self.REMOTE_SONNET, conv, search=True, schema=None
+        )
+        self.assertEqual(
+            (resumed.session, resumed.instruction, resumed.search), ("s1", "", True)
+        )
+        self.assertEqual(resumed.content, [{"type": "text", "text": "q2"}])
+        fresh = models.claude_cli_request(self.LOCAL, conv, search=False, schema=None)
+        self.assertEqual(
+            (fresh.session, fresh.instruction, fresh.search), (None, "规则", False)
+        )
+        self.assertTrue(fresh.content[0]["text"].startswith(models.CLI_EARLIER))
+
+    def test_inline_media_uses_anthropic_blocks_and_gone_session_rebuilds_once(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            image = Path(d, "p.png")
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            conv = Conversation(
+                "规则",
+                [
+                    user("q1"),
+                    self.held("s1", "ssh://devbox"),
+                    models.user_turn(
+                        [("看图", False), (models.Media.of(image), False)]
+                    ),
+                ],
+            )
+            requests: list[claude_cli.Request] = []
+
+            def fake(
+                entry: Entry,
+                request: claude_cli.Request,
+                effort: str | None,
+                on_start: Any = None,
+            ) -> Reply:
+                requests.append(request)
+                if request.session:
+                    raise streams.Gone("gone")
+                return Reply("红", {})
+
+            with mock.patch.object(claude_cli, "run", fake):
+                self.assertEqual(models.send(self.REMOTE, conv, "xhigh").text, "红")
+        self.assertEqual(
+            ([r.session for r in requests], conv.turns[1].get("as_text")),
+            (["s1", None], True),
+        )
+        self.assertEqual([b["type"] for b in requests[0].content], ["text", "image"])
 
 
 class AsTextTest(unittest.TestCase):

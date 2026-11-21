@@ -614,8 +614,8 @@ def _streamed(
                 return _read_anthropic(_sdk_events(entry, body))
             case "openai-responses":
                 return _read_responses(_sdk_events(entry, body))
-            case "antigravity-cli":
-                raise ValueError("agy 的轮次由 agy.run 发送")
+            case "antigravity-cli" | "claude-cli":
+                raise ValueError(f"{entry['protocol']} 的轮次不由 streams.stream 发送")
     except SDK_ERRORS as e:
         raise _failure(e) from None
     except RefreshError as e:

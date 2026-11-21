@@ -33,32 +33,72 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(endpoints.ConfigError):
                 endpoints.load(str(config))
 
-    def test_an_agy_entry_needs_neither_an_address_nor_a_key(self) -> None:
+    def test_cli_entries_need_neither_an_address_nor_a_key_and_reject_api_only_fields(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as d:
             config = Path(d) / "reader-testing.json"
             config.write_text(
                 json.dumps(
-                    {"endpoints": {"a": {"protocol": "antigravity-cli", "model": "m"}}}
-                )
-            )
-            self.assertEqual(
-                endpoints.endpoint(endpoints.load(str(config)), "a")["model"], "m"
-            )
-            config.write_text(
-                json.dumps(
                     {
                         "endpoints": {
-                            "o": {
-                                "protocol": "openai-responses",
+                            "a": {
+                                "protocol": "antigravity-cli",
                                 "model": "m",
-                                "api_key": "k",
-                            }
+                                "proxy": "http://127.0.0.1:10808",
+                            },
+                            "c": {
+                                "protocol": "claude-cli",
+                                "ssh": "devbox",
+                                "program": "/usr/local/bin/claude",
+                                "model": "claude-opus-5-5",
+                            },
                         }
                     }
                 )
             )
-            with self.assertRaisesRegex(endpoints.ConfigError, "base_url"):
-                endpoints.load(str(config))
+            found = endpoints.load(str(config))
+            self.assertEqual(endpoints.endpoint(found, "a")["model"], "m")
+            self.assertEqual(endpoints.endpoint(found, "c").get("ssh"), "devbox")
+            for bad, pattern in (
+                (
+                    {"protocol": "openai-responses", "model": "m", "api_key": "k"},
+                    "base_url",
+                ),
+                (
+                    {"protocol": "claude-cli", "model": "m", "base_url": "http://x"},
+                    "base_url",
+                ),
+                (
+                    {"protocol": "claude-cli", "model": "m", "api_key": "k"},
+                    "api_key",
+                ),
+                (
+                    {"protocol": "claude-cli", "model": "m", "cache_ttl": "1h"},
+                    "cache_ttl",
+                ),
+                (
+                    {"protocol": "antigravity-cli", "model": "m", "ssh": "devbox"},
+                    "ssh",
+                ),
+                (
+                    {"protocol": "claude-cli", "model": "m", "ssh": ""},
+                    "ssh",
+                ),
+                (
+                    {
+                        "protocol": "anthropic",
+                        "base_url": "http://x",
+                        "model": "m",
+                        "api_key": "k",
+                        "program": "claude",
+                    },
+                    "program",
+                ),
+            ):
+                config.write_text(json.dumps({"endpoints": {"x": bad}}))
+                with self.assertRaisesRegex(endpoints.ConfigError, pattern):
+                    endpoints.load(str(config))
 
     def test_a_model_given_for_the_call_replaces_the_entry_s_default(self) -> None:
         found = {

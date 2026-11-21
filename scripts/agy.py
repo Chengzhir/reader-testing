@@ -11,14 +11,13 @@ agy treats the whole repository around its working directory as the workspace, s
 
 import json
 import shutil
-import subprocess
-import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import cli
 from endpoints import Entry
 from streams import Body, Event, Gone, Reply, Retryable
 
@@ -61,12 +60,12 @@ def _agent(request: Request) -> str:
 
 
 def _outside_repositories(workspace: Path) -> None:
-    for folder in (workspace, *workspace.parents):
-        if (folder / ".git").exists():
-            raise RuntimeError(
-                f"临时目录 {workspace} 位于 git 仓库 {folder} 内，agy 会将整个仓库当作工作区，使模型能够读取其中的文件。"
-                "请将临时目录（Python 依次读取环境变量 TMPDIR、TEMP、TMP）指向仓库以外的目录后重试。"
-            )
+    cli.outside_repositories(
+        workspace,
+        "临时目录",
+        "agy 会将整个仓库当作工作区，使模型能够读取其中的文件。"
+        "请将临时目录（Python 依次读取环境变量 TMPDIR、TEMP、TMP）指向仓库以外的目录后重试。",
+    )
 
 
 def _message(request: Request, workspace: Path) -> str:
@@ -90,9 +89,10 @@ def _message(request: Request, workspace: Path) -> str:
 def command(
     entry: Entry, request: Request, effort: str | None, workspace: Path
 ) -> list[str]:
-    if not (program := shutil.which("agy")):
+    wanted = entry.get("program") or "agy"
+    if not (program := shutil.which(wanted)):
         raise RuntimeError(
-            "未找到 agy 命令。请确认已安装 Antigravity CLI，且 agy 所在目录已加入 PATH。"
+            f"未找到 {wanted} 命令。请确认已安装 Antigravity CLI，且所在目录已加入 PATH。"
         )
     args = [
         program,
@@ -125,10 +125,7 @@ def run(
     """Runs agy for one turn. A conversation agy no longer has is replaced by a new one, which agy reports with another
     id; that raises Gone before the model answers, so the turns can go as text instead.
     """
-    with (
-        tempfile.TemporaryDirectory(prefix="reader-testing-agy-") as folder,
-        tempfile.TemporaryFile("w+", encoding="utf-8") as errors,
-    ):
+    with tempfile.TemporaryDirectory(prefix="reader-testing-agy-") as folder:
         workspace = Path(folder)
         _outside_repositories(workspace)
         if not request.conversation:
@@ -140,49 +137,23 @@ def run(
             {"event": "user", "message": {"content": _message(request, workspace)}},
             ensure_ascii=False,
         )
-        # A caller with no console of its own would otherwise have Windows open a terminal window for agy.
-        windowless = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        process = subprocess.Popen(
+
+        def on_event(event: Event) -> None:
+            if event.get("event") == "init" and isinstance(
+                started := event.get("conversation_id"), str
+            ):
+                if request.conversation and started != request.conversation:
+                    raise Gone(f"agy 中未找到对话 {request.conversation}")
+                if on_start and not request.conversation:
+                    on_start(f"agy conversation {started}")
+
+        events, code, errors = cli.run_stream(
             command(entry, request, effort, workspace),
+            line + "\n",
             cwd=workspace,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=errors,
-            text=True,
-            encoding="utf-8",
-            creationflags=windowless,
+            on_event=on_event,
         )
-        assert process.stdin and process.stdout
-        process.stdin.write(line + "\n")
-        process.stdin.close()
-        try:
-            events = _events(process.stdout, request.conversation, on_start)
-        except BaseException:
-            process.kill()
-            raise
-        finally:
-            process.wait()
-        errors.seek(0)
-        return _reply(events, request, process.returncode, errors.read())
-
-
-def _events(
-    lines: Any, continuing: str | None, on_start: Callable[[str], None] | None
-) -> list[Event]:
-    events: list[Event] = []
-    for line in lines:
-        if not line.startswith("{"):
-            continue
-        event: Event = json.loads(line)
-        events.append(event)
-        if event.get("event") == "init" and isinstance(
-            started := event.get("conversation_id"), str
-        ):
-            if continuing and started != continuing:
-                raise Gone(f"agy 中未找到对话 {continuing}")
-            if on_start and not continuing:
-                on_start(f"agy conversation {started}")
-    return events
+        return _reply(events, request, code, errors)
 
 
 def _reply(events: list[Event], request: Request, code: int, errors: str) -> Reply:
@@ -191,7 +162,7 @@ def _reply(events: list[Event], request: Request, code: int, errors: str) -> Rep
     )
     if result is None:
         raise RuntimeError(
-            f"agy 未返回结果（退出码 {code}）；标准错误输出：{errors.strip()[-1500:]}"
+            f"agy 未返回结果（退出码 {code}）；标准错误输出：{cli.tail(errors)}"
         )
     steps: list[dict[str, Any]] = [
         e["step_update"]
@@ -213,9 +184,7 @@ def _reply(events: list[Event], request: Request, code: int, errors: str) -> Rep
     else:
         text = str(result.get("response") or "").removesuffix("\n")
     if not text:
-        raise RuntimeError(
-            f"agy 返回的回答缺少正文；标准错误输出：{errors.strip()[-1500:]}"
-        )
+        raise RuntimeError(f"agy 返回的回答缺少正文；标准错误输出：{cli.tail(errors)}")
     conversation = {
         "conversation_id": result["conversation_id"],
         "tools": list(request.tools),

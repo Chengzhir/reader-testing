@@ -32,6 +32,11 @@
       "protocol": "antigravity-cli",
       "model": "claude-opus-5-5",
       "effort": "high"
+    },
+    "claude-cli": {
+      "protocol": "claude-cli",
+      "model": "claude-opus-5-5",
+      "effort": "xhigh"
     }
   }
 }

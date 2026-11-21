@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest import mock
 
 import agy
+import cli
 import streams
 from endpoints import Entry
 
@@ -57,7 +58,8 @@ class Process:
         }
         self.stdin = mock.Mock()
         self.stdout = iter(
-            json.dumps(e, ensure_ascii=False) + "\n" for e in self.events
+            (json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8")
+            for e in self.events
         )
         self.returncode = 0
         return self
@@ -69,7 +71,8 @@ class Process:
         return 0
 
     def message(self) -> str:
-        return json.loads(self.stdin.write.call_args.args[0])["message"]["content"]
+        raw: bytes = self.stdin.write.call_args.args[0]
+        return json.loads(raw.decode("utf-8"))["message"]["content"]
 
 
 def run(
@@ -77,7 +80,7 @@ def run(
 ) -> tuple[streams.Reply, Process]:
     process = Process(events)
     with (
-        mock.patch.object(agy.subprocess, "Popen", process),
+        mock.patch.object(cli.subprocess, "Popen", process),
         mock.patch.object(agy.shutil, "which", return_value="agy"),
     ):
         return agy.run(ENTRY, request, "high", on_start), process
@@ -148,7 +151,7 @@ class RunTest(unittest.TestCase):
         self.assertIsNone(process.started["agent"])
         process = Process([{"event": "init", "conversation_id": "c9"}, result()])
         with (
-            mock.patch.object(agy.subprocess, "Popen", process),
+            mock.patch.object(cli.subprocess, "Popen", process),
             mock.patch.object(agy.shutil, "which", return_value="agy"),
             self.assertRaises(streams.Gone),
         ):

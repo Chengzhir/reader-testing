@@ -1,12 +1,14 @@
 """Model endpoints for the reader-testing scripts, read from one JSON config file.
 
 The config lists endpoints by name. Each entry says which wire protocol to speak and where; streams.py makes the
-calls through each provider's official SDK, and agy.py runs the local Antigravity CLI:
+calls through each provider's official SDK, agy.py runs the local Antigravity CLI, and claude_cli.py runs the
+Claude Code CLI locally or over SSH:
   - "gemini-interactions": Google's Interactions API, at AI Studio (base_url .../v1beta, an API key) or at Agent
                            Platform (base_url .../v1beta1/projects/<project>/locations/<location>, OAuth credentials).
   - "openai-responses":    OpenAI Responses API or a relay that speaks it.
   - "anthropic":           Anthropic Messages API or a relay that speaks it.
   - "antigravity-cli":     agy on this machine, signed in to its own account; no base_url and no key.
+  - "claude-cli":          Claude Code CLI locally or on a remote host via "ssh"; no base_url and no key.
 Keys come from the entry ("api_key"), or from a file it names ("api_key_file"). A Google entry can name an OAuth
 credentials file instead ("credentials_file": the authorized_user JSON that gcloud and google_oauth.py write), as
 Agent Platform's Interactions API requires. "search": false marks an endpoint that does not run the provider's own
@@ -22,8 +24,11 @@ from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
 type ApiProtocol = Literal["gemini-interactions", "openai-responses", "anthropic"]
-type WireProtocol = ApiProtocol | Literal["antigravity-cli"]
-PROTOCOLS: tuple[str, ...] = (*get_args(ApiProtocol.__value__), "antigravity-cli")
+type CliProtocol = Literal["antigravity-cli", "claude-cli"]
+type WireProtocol = ApiProtocol | CliProtocol
+CLI_PROTOCOLS: tuple[str, ...] = get_args(CliProtocol.__value__)
+PROTOCOLS: tuple[str, ...] = (*get_args(ApiProtocol.__value__), *CLI_PROTOCOLS)
+API_ONLY_FIELDS = ("base_url", "api_key", "api_key_file", "max_tokens")
 
 
 class Entry(TypedDict):
@@ -38,6 +43,8 @@ class Entry(TypedDict):
     max_tokens: NotRequired[int]
     proxy: NotRequired[str]
     search: NotRequired[bool]
+    ssh: NotRequired[str]
+    program: NotRequired[str]
 
 
 class ConfigError(SystemExit):
@@ -68,23 +75,47 @@ def load(explicit: str | None = None) -> dict[str, dict[str, Any]]:
     if not found:
         raise ConfigError(f"{path} 里没有 endpoints。")
     for name, entry in found.items():
-        if entry.get("protocol") not in PROTOCOLS:
+        protocol = entry.get("protocol")
+        if protocol not in PROTOCOLS:
             raise ConfigError(
                 f"{path} 里 endpoints.{name}.protocol 须为 {', '.join(PROTOCOLS)} 之一。"
             )
-        for field in (
-            ("model",)
-            if entry["protocol"] == "antigravity-cli"
-            else ("base_url", "model")
-        ):
+        is_cli = protocol in CLI_PROTOCOLS
+        for field in ("model",) if is_cli else ("base_url", "model"):
             if not entry.get(field):
                 raise ConfigError(f"{path} 里 endpoints.{name} 缺少 {field}。")
+        if is_cli:
+            for field in API_ONLY_FIELDS:
+                if entry.get(field) is not None:
+                    raise ConfigError(
+                        f"{path} 里 endpoints.{name}.{field} 不能用于 {protocol} 协议。"
+                    )
         if entry.get("cache_ttl") not in (None, "5m", "1h"):
             raise ConfigError(f"{path} 里 endpoints.{name}.cache_ttl 须为 5m 或 1h。")
-        if entry.get("credentials_file") and entry["protocol"] != "gemini-interactions":
+        if entry.get("cache_ttl") is not None and protocol != "anthropic":
+            raise ConfigError(
+                f"{path} 里 endpoints.{name}.cache_ttl 只用于 anthropic 协议。"
+            )
+        if entry.get("credentials_file") and protocol != "gemini-interactions":
             raise ConfigError(
                 f"{path} 里 endpoints.{name}.credentials_file 只用于 gemini-interactions 协议。"
             )
+        if "ssh" in entry and entry["ssh"] is not None:
+            if protocol != "claude-cli":
+                raise ConfigError(
+                    f"{path} 里 endpoints.{name}.ssh 只用于 claude-cli 协议。"
+                )
+            if not isinstance(entry["ssh"], str) or not entry["ssh"].strip():
+                raise ConfigError(f"{path} 里 endpoints.{name}.ssh 须为非空字符串。")
+        if "program" in entry and entry["program"] is not None:
+            if not is_cli:
+                raise ConfigError(
+                    f"{path} 里 endpoints.{name}.program 只用于 CLI 协议。"
+                )
+            if not isinstance(entry["program"], str) or not entry["program"].strip():
+                raise ConfigError(
+                    f"{path} 里 endpoints.{name}.program 须为非空字符串。"
+                )
     return found
 
 
@@ -102,7 +133,7 @@ def endpoint(
     if entry.get("credentials_file"):
         entry["credentials_file"] = str(Path(entry["credentials_file"]).expanduser())
     if (
-        entry["protocol"] != "antigravity-cli"
+        entry["protocol"] not in CLI_PROTOCOLS
         and not entry.get("api_key")
         and not entry.get("credentials_file")
     ):

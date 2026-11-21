@@ -1,14 +1,15 @@
-"""Conversations with the models of the config; streams.py makes the requests.
+"""Conversations with the models of the config; streams.py, agy.py and claude_cli.py make the requests.
 
 A conversation is a system instruction and a list of turns. Each turn the model answered keeps, beside its text and its
 readable thinking, the model's own output as the endpoint returned it: Claude's content blocks (thinking with its
 signature), the Responses API's output items (encrypted reasoning, search calls, messages), Gemini's interaction id,
-or the conversation agy keeps. The endpoint that produced a turn gets that output back with later requests, whatever
-model, instruction or search setting they use, and decides itself what of it the model reads; Gemini goes on from the
-latest interaction of the endpoint, and agy from the conversation of its latest answer. Turns from another endpoint, and turns whose signature or encrypted content the endpoint
-rejected, go with their readable thinking before the answer: in an unsigned thinking block for Claude (or without the
-thinking block if the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, as an unsigned
-thought step for Gemini, and in a transcript ahead of the turn for agy, whose input takes text only.
+or the session a CLI backend keeps (agy conversation id or Claude Code CLI session id). The endpoint that produced a
+turn gets that output back with later requests, whatever model, instruction or search setting they use, and decides
+itself what of it the model reads; Gemini goes on from the latest interaction of the endpoint, and a CLI backend from
+the session of its latest answer. Turns from another endpoint, and turns whose signature or encrypted content the
+endpoint rejected, go with their readable thinking before the answer: in an unsigned thinking block for Claude (or
+without the thinking block if the endpoint rejects unsigned thinking blocks as well), in a <thinking> tag for GPT, as
+an unsigned thought step for Gemini, and in a transcript ahead of the turn for CLI backends.
 """
 
 import base64
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import agy
+import claude_cli
 import streams
 from endpoints import ApiProtocol, Entry
 from streams import Body, Citation, Reply, Usage
@@ -242,22 +244,30 @@ def search_tools(protocol: ApiProtocol) -> list[Body]:
             ]
 
 
+def locator(entry: Entry) -> str:
+    """Where the endpoint lives: an HTTP base URL, an ssh://<destination> host, or '' for a local CLI."""
+    if ssh := entry.get("ssh"):
+        return f"ssh://{ssh}"
+    return entry.get("base_url", "")
+
+
 def origin(entry: Entry) -> Origin:
     return {
         "protocol": entry["protocol"],
-        "base_url": entry.get("base_url", ""),
+        "base_url": locator(entry),
         "model": entry["model"],
     }
 
 
 def _same_endpoint(turn: Turn, entry: Entry) -> bool:
     """Whether the answer came from the endpoint the request goes to, which reads its output unless it has rejected it.
-    Every agy entry is the one agy on this machine."""
+    Entries sharing a CLI protocol and host (local or the same ssh destination) share that CLI's session store.
+    """
     made = turn.get("origin")
     return (
         made is not None
         and made["protocol"] == entry["protocol"]
-        and made["base_url"] == entry.get("base_url", "")
+        and made["base_url"] == locator(entry)
         and not turn.get("as_text")
     )
 
@@ -424,47 +434,49 @@ def _interactions_steps(turn: Turn) -> list[Body]:
     ]
 
 
-# What leads a message to agy that carries earlier turns or added instructions: the earlier turns of a new
-# conversation, or the turns after the latest answer of a continued one; how to answer; the added instructions.
-AGY_EARLIER = "<history> 中是此前的对话记录，仅作背景；"
-AGY_LATER = "<history> 中补充了你上一次回答之后的对话记录，仅作背景；"
-AGY_ANSWER = "请只针对 <current_turn> 中的内容作答，不要在回答中使用这些标签。"
-AGY_ADDED = "<additional_instructions> 中是自本轮起生效的追加指令，请一并遵循"
+# What leads a message to a CLI backend that carries earlier turns or added instructions: the earlier turns of a new
+# session, or the turns after the latest answer of a continued one; how to answer; the added instructions.
+CLI_EARLIER = "<history> 中是此前的对话记录，仅作背景；"
+CLI_LATER = "<history> 中补充了你上一次回答之后的对话记录，仅作背景；"
+CLI_ANSWER = "请只针对 <current_turn> 中的内容作答，不要在回答中使用这些标签。"
+CLI_ADDED = "<additional_instructions> 中是自本轮起生效的追加指令，请一并遵循"
 
 
-def _agy_pieces(turn: Turn) -> list[agy.Piece]:
-    """A user turn for agy: text, with a file of UTF-8 text as its text and any other file as the file to open."""
-    out: list[agy.Piece] = []
-    for piece, _ in _segments(turn):
-        if isinstance(piece, str):
-            out.append(piece)
-        elif (text := _utf8(Path(piece.path).read_bytes())) is not None:
-            out.append(text)
-        else:
-            out.append(Path(piece.path))
-    return out
+@dataclass(frozen=True, slots=True)
+class _Hosted:
+    """The CLI-agnostic view of one turn for a backend that keeps its own session: the latest saved session record of
+    this endpoint (or None for a new session), the system instruction for a new session, and the turn's pieces with any
+    intervening history and added instructions framed ahead of it."""
+
+    held: dict[str, Any] | None
+    instruction: str
+    message: list[Piece]
 
 
-def _agy_message(
+def _turn_pieces(turn: Turn) -> list[Piece]:
+    return [piece for piece, _ in _segments(turn)]
+
+
+def _cli_message(
     history: Sequence[Turn], current: Turn, added: str, later: bool
-) -> list[agy.Piece]:
-    """The turn as agy reads it: as it is, or after the earlier turns and the added instruction it must go with."""
+) -> list[Piece]:
+    """The turn for a CLI backend: as it is, or framed after the earlier turns and the added instruction it goes with."""
     if not history and not added:
-        return _agy_pieces(current)
+        return _turn_pieces(current)
     if history:
-        lead = f"{AGY_LATER if later else AGY_EARLIER}{AGY_ANSWER}\n" + (
-            f"{AGY_ADDED}。\n" if added else ""
+        lead = f"{CLI_LATER if later else CLI_EARLIER}{CLI_ANSWER}\n" + (
+            f"{CLI_ADDED}。\n" if added else ""
         )
     else:
-        lead = f"{AGY_ADDED}；{AGY_ANSWER}\n"
-    out: list[agy.Piece] = [lead, "\n"]
+        lead = f"{CLI_ADDED}；{CLI_ANSWER}\n"
+    out: list[Piece] = [lead, "\n"]
     if history:
         out.append("<history>\n")
         for n, turn in enumerate(history):
             if turn["role"] == "user":
                 out += [
                     f'<turn index="{n // 2 + 1}">\n<user>\n',
-                    *_agy_pieces(turn),
+                    *_turn_pieces(turn),
                     "\n</user>\n",
                 ]
             else:
@@ -481,19 +493,11 @@ def _agy_message(
         out.append(
             f"<additional_instructions>\n{added}\n</additional_instructions>\n\n"
         )
-    return [*out, "<current_turn>\n", *_agy_pieces(current), "\n</current_turn>"]
+    return [*out, "<current_turn>\n", *_turn_pieces(current), "\n</current_turn>"]
 
 
-def agy_request(
-    entry: Entry, conv: Conversation, search: bool, schema: Body | None
-) -> agy.Request:
-    """The last user turn for agy. It goes on in the conversation of the endpoint's latest answer, with the turns after
-    that answer, and the instructions they add, as text before it; with no such answer, a new conversation takes every
-    instruction as its own and all earlier turns as text. A conversation keeps the tools it was created with, so a new
-    one gets search whenever the endpoint can search, and finish when its first turn asks for a schema; a turn that
-    needs a tool its conversation lacks is an error, since a new conversation in its place would not have what the
-    provider has cached of the old one."""
-    searchable = entry.get("search", True)
+def _hosted(entry: Entry, conv: Conversation) -> _Hosted:
+    """Splits a conversation at the endpoint's latest reusable answer for a CLI backend that keeps its own session."""
     *earlier, current = conv.turns
     answers = [
         i
@@ -501,34 +505,84 @@ def agy_request(
         if t["role"] == "assistant" and _same_endpoint(t, entry) and t.get("raw")
     ]
     if not answers:
-        return agy.Request(
+        return _Hosted(
             None,
             _instructions(conv),
-            agy.tools(searchable, schema is not None),
-            _agy_message(earlier, current, "", later=False),
-            schema,
+            _cli_message(earlier, current, "", later=False),
         )
     held: dict[str, Any] = (earlier[answers[-1]].get("raw") or [{}])[0]
-    if missing := [
-        tool
-        for tool in agy.tools(search and searchable, schema is not None)
-        if tool not in held["tools"]
-    ]:
-        raise RuntimeError(
-            f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {held['conversation_id']} 创建时未启用上述工具；"
-            "agy 对话的工具在创建时确定，请新建对话重新开始。"
-        )
     later = earlier[answers[-1] + 1 :]
     added = "\n\n".join(
         s
         for t in [*later, current]
         if t["role"] == "user" and (s := t.get("system", ""))
     )
+    return _Hosted(held, "", _cli_message(later, current, added, later=True))
+
+
+def _agy_pieces(pieces: Sequence[Piece]) -> list[agy.Piece]:
+    """Pieces as agy takes them: text, with a file of UTF-8 text as its text and any other file as a path to open."""
+    out: list[agy.Piece] = []
+    for piece in pieces:
+        if isinstance(piece, str):
+            out.append(piece)
+        elif (text := _utf8(Path(piece.path).read_bytes())) is not None:
+            out.append(text)
+        else:
+            out.append(Path(piece.path))
+    return out
+
+
+def agy_request(
+    entry: Entry, conv: Conversation, search: bool, schema: Body | None
+) -> agy.Request:
+    """The last user turn for agy. A conversation keeps the tools it was created with, so a new one gets search
+    whenever the endpoint can search, and finish when its first turn asks for a schema; a turn that needs a tool its
+    conversation lacks is an error, since a new conversation in its place would not have what the provider has cached
+    of the old one."""
+    searchable = entry.get("search", True)
+    hosted = _hosted(entry, conv)
+    pieces = _agy_pieces(hosted.message)
+    if hosted.held is None:
+        return agy.Request(
+            None,
+            hosted.instruction,
+            agy.tools(searchable, schema is not None),
+            pieces,
+            schema,
+        )
+    if missing := [
+        tool
+        for tool in agy.tools(search and searchable, schema is not None)
+        if tool not in hosted.held["tools"]
+    ]:
+        raise RuntimeError(
+            f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {hosted.held['conversation_id']} 创建时未启用上述工具；"
+            "agy 对话的工具在创建时确定，请新建对话重新开始。"
+        )
     return agy.Request(
-        held["conversation_id"],
+        hosted.held["conversation_id"],
         "",
-        tuple(held["tools"]),
-        _agy_message(later, current, added, later=True),
+        tuple(hosted.held["tools"]),
+        pieces,
+        schema,
+    )
+
+
+def claude_cli_request(
+    entry: Entry, conv: Conversation, search: bool, schema: Body | None
+) -> claude_cli.Request:
+    """The last user turn for Claude Code CLI: inline Anthropic content blocks and per-turn web search toggle."""
+    hosted = _hosted(entry, conv)
+    content = [
+        part(piece, "anthropic")
+        for piece, _ in merged((p, False) for p in hosted.message)
+    ]
+    return claude_cli.Request(
+        hosted.held["session_id"] if hosted.held is not None else None,
+        hosted.instruction,
+        content,
+        search and entry.get("search", True),
         schema,
     )
 
@@ -548,11 +602,11 @@ def body(
     turns put them (the last turn of a run). continuing is a paused answer to go on with (Claude). schema, a JSON schema,
     constrains the answer."""
     model, protocol = entry["model"], entry["protocol"]
+    if protocol in ("antigravity-cli", "claude-cli"):
+        raise ValueError(f"{protocol} 的轮次不由 body 构造")
     tools = (
         search_tools(protocol)
-        if protocol != "antigravity-cli"
-        and entry.get("search", True)
-        and (search or protocol == "anthropic")
+        if entry.get("search", True) and (search or protocol == "anthropic")
         else None
     )
     off = tools is not None and not search
@@ -634,8 +688,6 @@ def body(
                     "mime_type": "application/json",
                     "schema": schema,
                 }
-        case "antigravity-cli":
-            raise ValueError("agy 的轮次由 agy_request 构造")
     if tools:
         out["tools"] = tools
     return out
@@ -792,13 +844,24 @@ def _attempt(
     schema: Body | None,
     on_start: Callable[[str], None] | None,
 ) -> Reply:
-    if entry["protocol"] == "antigravity-cli":
-        return agy.run(
-            entry, agy_request(entry, conv, search, schema), effort, on_start
-        )
-    return streams.stream(
-        entry, body(entry, conv, effort, search, advance, continuing, schema), on_start
-    )
+    match entry["protocol"]:
+        case "antigravity-cli":
+            return agy.run(
+                entry, agy_request(entry, conv, search, schema), effort, on_start
+            )
+        case "claude-cli":
+            return claude_cli.run(
+                entry,
+                claude_cli_request(entry, conv, search, schema),
+                effort,
+                on_start,
+            )
+        case _:
+            return streams.stream(
+                entry,
+                body(entry, conv, effort, search, advance, continuing, schema),
+                on_start,
+            )
 
 
 def _has_claude_signature(turn: Turn, entry: Entry) -> bool:
