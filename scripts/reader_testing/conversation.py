@@ -54,7 +54,9 @@ type Segment = tuple[Piece, bool]
 
 
 class Origin(TypedDict):
-    """The endpoint that produced an answer, which alone can read its raw output; model is kept for the record."""
+    """The endpoint that produced an answer, which alone can read its raw output; base_url holds locator(entry)
+    (an HTTP base URL, ssh://<host>, or '' for a local CLI), and model is kept for the record.
+    """
 
     protocol: str
     base_url: str

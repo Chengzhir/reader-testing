@@ -109,15 +109,34 @@ def _as_text(turn: Turn) -> str:
     )
 
 
+def _unsigned_thinking(turn: Turn) -> str:
+    return "" if turn.get("drop_thinking") else turn.get("thinking", "")
+
+
 def _anthropic_unsigned(turn: Turn) -> list[Body]:
     """An answer for Claude without a signature: an unsigned thinking block (unless dropped), then the text."""
-    thinking = "" if turn.get("drop_thinking") else turn.get("thinking", "")
     blocks: list[Body] = (
-        [{"type": "thinking", "thinking": thinking}] if thinking else []
+        [{"type": "thinking", "thinking": thinking}]
+        if (thinking := _unsigned_thinking(turn))
+        else []
     )
     if turn["text"] or not blocks:
         blocks.append({"type": "text", "text": turn["text"]})
     return blocks
+
+
+def replays_signed(turn: Turn, entry: Entry) -> bool:
+    """Whether an Anthropic request will replay signed or redacted thinking blocks from this turn."""
+    return same_endpoint(turn, entry) and any(
+        (b.get("type") == "thinking" and b.get("signature"))
+        or b.get("type") == "redacted_thinking"
+        for b in (turn.get("raw") or [])
+    )
+
+
+def renders_thinking(turn: Turn) -> bool:
+    """Whether _anthropic_unsigned() will emit an unsigned thinking block for this turn."""
+    return bool(_unsigned_thinking(turn))
 
 
 def _marker(entry: Entry) -> Body | None:
@@ -253,6 +272,7 @@ def body(
     entry: Entry,
     conv: Conversation,
     effort: str | None,
+    *,
     search: bool,
     advance: bool = True,
     continuing: Reply | None = None,

@@ -28,7 +28,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from reader_testing import conversation, endpoints, models, replies
+from reader_testing import conversation, dispatch, endpoints, replies
 from reader_testing.conversation import Conversation, Media, Segment
 from reader_testing.endpoints import Entry
 
@@ -192,7 +192,7 @@ def main() -> None:
     started = time.time()
     try:
         # A long background generation can be looked up at Google by this id while the script waits.
-        reply = models.send(
+        reply = dispatch.send(
             entry,
             conv,
             effort,

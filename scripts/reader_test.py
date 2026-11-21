@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from reader_testing import conversation, endpoints, models, replies
+from reader_testing import conversation, dispatch, endpoints, replies
 from reader_testing.conversation import Conversation, Media, Segment
 from reader_testing.endpoints import Entry
 from reader_testing.replies import Body, Usage
@@ -244,7 +244,7 @@ def ask(
     refused turn leaves the conversation as it was."""
     conv.turns.append(conversation.user_turn(segments))
     try:
-        reply = models.send(
+        reply = dispatch.send(
             entry, conv, effort, advance=advance, schema=schema, on_retry=retried
         )
     except (replies.Retryable, RuntimeError) as e:

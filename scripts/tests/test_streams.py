@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
-from reader_testing import conversation, models, replies
+from reader_testing import conversation, dispatch, replies
 from reader_testing.backends import streams
 from reader_testing.conversation import Conversation, Turn
 from reader_testing.endpoints import Entry, WireProtocol
@@ -233,7 +233,7 @@ class StreamTest(unittest.TestCase):
             mock.patch.object(streams.time, "sleep") as sleep,
             self.assertRaisesRegex(RuntimeError, "Interaction ix"),
         ):
-            models.send(
+            dispatch.send(
                 entry("gemini-interactions"), Conversation("", [user("q")]), None
             )
         self.assertEqual(

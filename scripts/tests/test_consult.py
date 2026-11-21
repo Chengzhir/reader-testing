@@ -9,7 +9,7 @@ from typing import Any, cast
 from unittest import mock
 
 import consult
-from reader_testing import conversation, models
+from reader_testing import conversation, dispatch
 from reader_testing.conversation import Conversation, Media, Turn
 from reader_testing.endpoints import Entry
 from reader_testing.replies import Citation, Reply
@@ -141,7 +141,7 @@ class AskTest(unittest.TestCase):
             return reply or Reply("答", ({},), interaction_id="i")
 
         with (
-            mock.patch.object(models, "send", send),
+            mock.patch.object(dispatch, "send", send),
             mock.patch.object(sys, "argv", ["consult.py", "ask", *argv]),
             contextlib.redirect_stdout(io.StringIO()),
         ):

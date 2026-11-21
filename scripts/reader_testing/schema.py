@@ -69,8 +69,10 @@ def _is(value: Any, kind: str) -> bool:
             return isinstance(value, int) and not isinstance(value, bool)
         case "number":
             return isinstance(value, (int, float)) and not isinstance(value, bool)
-        case _:
+        case "null":
             return value is None
+        case _:
+            raise ValueError(f"不支持的 schema 类型：{kind!r}")
 
 
 def conforming(reply: Reply, schema: Body) -> None:

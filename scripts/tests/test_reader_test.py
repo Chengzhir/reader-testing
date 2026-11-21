@@ -10,7 +10,7 @@ from typing import Any, cast
 from unittest import mock
 
 import reader_test
-from reader_testing import models, schema
+from reader_testing import dispatch, schema
 from reader_testing.conversation import Conversation, Media
 from reader_testing.endpoints import Entry
 from reader_testing.replies import Reply
@@ -58,7 +58,7 @@ class AskTest(unittest.TestCase):
     ) -> None:
         conv = Conversation("你是读者。")
         sent = Sent(lambda c: json_reply({"belief": "好"}))
-        with mock.patch.object(models, "send", sent):
+        with mock.patch.object(dispatch, "send", sent):
             parsed, usage = reader_test.ask(
                 CLAUDE, conv, [("读", False)], None, reader_test.RESTATED
             )
@@ -68,7 +68,7 @@ class AskTest(unittest.TestCase):
         )
         self.assertEqual([t["role"] for t in conv.turns], ["user", "assistant"])
         with mock.patch.object(
-            models, "send", Sent(lambda c: Reply("", ({},), refusal="cyber"))
+            dispatch, "send", Sent(lambda c: Reply("", ({},), refusal="cyber"))
         ):
             parsed, _ = reader_test.ask(
                 CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED
@@ -118,7 +118,7 @@ class RunTest(unittest.TestCase):
             mock.patch.object(
                 reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)
             ),
-            mock.patch.object(models, "send", sent),
+            mock.patch.object(dispatch, "send", sent),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             reader_test.run(args)
@@ -232,7 +232,7 @@ class NotesStepTest(unittest.TestCase):
         current = reader_test.Run(
             CLAUDE, None, Path("unused.json"), Conversation("你是读者。")
         )
-        with mock.patch.object(models, "send", sent):
+        with mock.patch.object(dispatch, "send", sent):
             step = reader_test.notes_step(current, UNITS, k, ["笔记"], 5, 2, ["belief"])
         return step, [turns[-1] for _, turns, _ in sent.calls], sent.schemas
 

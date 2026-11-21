@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from reader_testing import conversation, models, replies, schema
+from reader_testing import conversation, dispatch, replies, schema
 from reader_testing.backends import agy, claude_cli, streams, wire
 from reader_testing.conversation import Conversation, Media, Turn
 from reader_testing.endpoints import ApiProtocol, Entry, WireProtocol
@@ -269,10 +269,12 @@ class SchemaTest(unittest.TestCase):
             with mock.patch.object(streams, "stream", return_value=Reply(text, ({},))):
                 if error:
                     with self.assertRaisesRegex(RuntimeError, "schema"):
-                        models.send(entry("anthropic"), conv, None, schema=self.SCHEMA)
+                        dispatch.send(
+                            entry("anthropic"), conv, None, schema=self.SCHEMA
+                        )
                 else:
                     self.assertEqual(
-                        models.send(
+                        dispatch.send(
                             entry("anthropic"), conv, None, schema=self.SCHEMA
                         ).text,
                         text,
@@ -281,7 +283,9 @@ class SchemaTest(unittest.TestCase):
             streams, "stream", return_value=Reply("", ({},), refusal="cyber")
         ):
             self.assertEqual(
-                models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal,
+                dispatch.send(
+                    entry("anthropic"), conv, None, schema=self.SCHEMA
+                ).refusal,
                 "cyber",
             )
 
@@ -386,7 +390,7 @@ class AgyTest(unittest.TestCase):
             return Reply("答", ({},))
 
         with mock.patch.object(agy, "run", fake):
-            self.assertEqual(models.send(self.AGY, conv, None).text, "答")
+            self.assertEqual(dispatch.send(self.AGY, conv, None).text, "答")
         self.assertEqual(
             ([r.conversation for r in requests], conv.turns[1].get("as_text")),
             (["c1", None], True),
@@ -456,7 +460,7 @@ class ClaudeCliTest(unittest.TestCase):
                 return Reply("红", ({},))
 
             with mock.patch.object(claude_cli, "run", fake):
-                self.assertEqual(models.send(self.REMOTE, conv, "xhigh").text, "红")
+                self.assertEqual(dispatch.send(self.REMOTE, conv, "xhigh").text, "红")
         self.assertEqual(
             ([r.session for r in requests], conv.turns[1].get("as_text")),
             (["s1", None], True),
@@ -479,7 +483,7 @@ class AsTextTest(unittest.TestCase):
             return outcome
 
         with mock.patch.object(streams, "stream", fake):
-            return models.send(target, conv, None), bodies
+            return dispatch.send(target, conv, None), bodies
 
     def test_claude_strips_signatures_into_unsigned_thinking_blocks_and_drops_them_if_rejected_again(
         self,
@@ -641,7 +645,7 @@ class AsTextTest(unittest.TestCase):
 
         forever = [
             Reply("半", ({},), raw=({"type": "text", "text": "半"},), paused=True)
-            for _ in range(models.PAUSES + 1)
+            for _ in range(dispatch.PAUSES + 1)
         ]
         with self.assertRaisesRegex(RuntimeError, "连续暂停"):
             self.send(Conversation("", [user("q")]), entry("anthropic"), *forever)
@@ -690,7 +694,7 @@ class PartTest(unittest.TestCase):
         probe = (
             "import sys; "
             f"sys.path.insert(0, {str(scripts_dir)!r}); "
-            "from reader_testing import models; "
+            "from reader_testing import dispatch; "
             "bad = [m for m in ('reader_testing.backends.streams', 'anthropic', 'openai', 'google.genai') if m in sys.modules]; "
             "assert not bad, bad"
         )
@@ -698,6 +702,29 @@ class PartTest(unittest.TestCase):
             [sys.executable, "-c", probe], capture_output=True, text=True
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_invalid_inputs_and_impossible_recovery_combinations_fail_fast(
+        self,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            schema.mismatch(None, {"type": "strng"})
+        with self.assertRaises(ValueError):
+            dispatch.send(entry("anthropic"), Conversation("", []), None)
+        with self.assertRaises(ValueError):
+            dispatch.send(
+                entry("anthropic"),
+                Conversation("", [user("q"), answer("anthropic", "a")]),
+                None,
+            )
+        with (
+            mock.patch.object(
+                streams, "stream", return_value=Reply("半", ({},), paused=True)
+            ),
+            self.assertRaisesRegex(RuntimeError, "暂停续接"),
+        ):
+            dispatch.send(
+                entry("openai-responses"), Conversation("", [user("q")]), None
+            )
 
 
 if __name__ == "__main__":
