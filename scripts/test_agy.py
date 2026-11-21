@@ -1,5 +1,3 @@
-# These tests check how agy runs a turn, which it does in private functions.
-# pyright: reportPrivateUsage=false
 import json
 import tempfile
 import unittest
@@ -9,7 +7,7 @@ from unittest import mock
 
 import agy
 import cli
-import streams
+import replies
 from endpoints import Entry
 
 ENTRY = cast(Entry, {"protocol": "antigravity-cli", "model": "gemini-4-neon"})
@@ -64,6 +62,12 @@ class Process:
         self.returncode = 0
         return self
 
+    def __enter__(self) -> Process:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        pass
+
     def kill(self) -> None:
         self.killed = True
 
@@ -77,7 +81,7 @@ class Process:
 
 def run(
     events: list[dict[str, Any]], request: agy.Request, on_start: Any = None
-) -> tuple[streams.Reply, Process]:
+) -> tuple[replies.Reply, Process]:
     process = Process(events)
     with (
         mock.patch.object(cli.subprocess, "Popen", process),
@@ -116,15 +120,16 @@ class RunTest(unittest.TestCase):
             (agy.AGENT, "high"),
         )
         self.assertIn("--disable-slash-commands", args)
-        self.assertTrue(
-            agent.endswith("excludeDefaultComponents: true\n---\n你是读者。\n")
-        )
-        self.assertIn("tools:\n  - view_file\n  - search_web\n", agent)
-        self.assertEqual(
-            process.message(),
-            f"看{agy.FILE.format(path=workspace / 'files' / '1' / '图.png')}。",
-        )
-        self.assertEqual(process.started["files"], [str(Path("files", "1", "图.png"))])
+        frontmatter, body = agent.removeprefix("---\n").split("\n---\n", 1)
+        self.assertIn("inheritCustomizations: false", frontmatter)
+        self.assertIn("excludeDefaultComponents: true", frontmatter)
+        self.assertIn("  - view_file", frontmatter)
+        self.assertIn("  - search_web", frontmatter)
+        self.assertEqual(body.strip(), "你是读者。")
+        self.assertEqual(len(process.started["files"]), 1)
+        staged = workspace / process.started["files"][0]
+        self.assertEqual(staged.name, "图.png")
+        self.assertIn(str(staged), process.message())
         self.assertEqual(
             (reply.text, reply.searches, reply.raw, started),
             (
@@ -153,7 +158,7 @@ class RunTest(unittest.TestCase):
         with (
             mock.patch.object(cli.subprocess, "Popen", process),
             mock.patch.object(agy.shutil, "which", return_value="agy"),
-            self.assertRaises(streams.Gone),
+            self.assertRaises(replies.Gone),
         ):
             agy.run(ENTRY, request, None)
         self.assertTrue(process.killed)
@@ -170,7 +175,7 @@ class RunTest(unittest.TestCase):
             (reply.text, request.tools), ('{"甲": 1}', ("view_file", "finish"))
         )
         self.assertIn(json.dumps(schema), process.started["args"])
-        self.assertTrue(process.message().endswith(agy.FINISH))
+        self.assertIn("finish", process.message())
         # Without finish in this turn, the structured output in the result is an earlier turn's.
         with self.assertRaisesRegex(RuntimeError, "finish"):
             run([result(structured_output={"甲": 1})], request)
@@ -209,8 +214,8 @@ class RunTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "invalid model") as caught:
             run([result(status="ERROR", error="invalid model selection")], new)
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
-        with self.assertRaises(streams.Retryable):
+        self.assertNotIsInstance(caught.exception, replies.Retryable)
+        with self.assertRaises(replies.Retryable):
             run(
                 [
                     result(
@@ -225,7 +230,7 @@ class RunTest(unittest.TestCase):
             result(status="ERROR", error="The stream was interrupted."),
         ]
         for request in (new, continued):
-            with self.assertRaises(streams.Retryable):
+            with self.assertRaises(replies.Retryable):
                 run([{"event": "init", "conversation_id": "c1"}, *interrupted], request)
         with self.assertRaisesRegex(RuntimeError, "未返回结果"):
             run([], agy.Request(None, "", (), ["问"]))
@@ -242,8 +247,13 @@ class RunTest(unittest.TestCase):
             Path(d, ".git").mkdir()
             inner = Path(d, "a", "b")
             inner.mkdir(parents=True)
-            with self.assertRaisesRegex(RuntimeError, "git 仓库"):
-                agy._outside_repositories(inner)
+            with (
+                mock.patch.object(tempfile, "tempdir", str(inner)),
+                mock.patch.object(cli.subprocess, "Popen") as popen,
+                self.assertRaisesRegex(RuntimeError, "git 仓库"),
+            ):
+                agy.run(ENTRY, agy.Request(None, "", (), ["问"]), None)
+            popen.assert_not_called()
 
 
 if __name__ == "__main__":

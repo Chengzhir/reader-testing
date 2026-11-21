@@ -1,8 +1,7 @@
-# These tests check how claude_cli runs turns and classifies results, which it does in private functions.
-# pyright: reportPrivateUsage=false
 import base64
 import json
 import shlex
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +10,7 @@ from unittest import mock
 
 import claude_cli
 import cli
-import streams
+import replies
 from endpoints import Entry
 
 LOCAL = cast(Entry, {"protocol": "claude-cli", "model": "claude-opus-5-5"})
@@ -98,6 +97,12 @@ class Process:
         self.written += data.decode("utf-8")
         return len(data)
 
+    def __enter__(self) -> Process:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        pass
+
     def kill(self) -> None:
         self.killed = True
 
@@ -114,7 +119,7 @@ def run_remote(
     returncode: int = 0,
     stderr: str = "",
     on_start: Any = None,
-) -> tuple[streams.Reply, Process]:
+) -> tuple[replies.Reply, Process]:
     process = Process(events, returncode=returncode, stderr=stderr)
     with (
         mock.patch.object(cli.subprocess, "Popen", process),
@@ -126,17 +131,20 @@ def run_remote(
 def run_local(
     events: list[dict[str, Any]],
     request: claude_cli.Request,
-    workdir: Path,
+    cache: Path,
     *,
     effort: str | None = "high",
     returncode: int = 0,
     stderr: str = "",
-) -> tuple[streams.Reply, Process]:
+) -> tuple[replies.Reply, Process]:
     process = Process(events, returncode=returncode, stderr=stderr)
     with (
         mock.patch.object(cli.subprocess, "Popen", process),
         mock.patch.object(claude_cli.shutil, "which", return_value="claude"),
-        mock.patch.object(claude_cli, "_local_workdir", return_value=workdir),
+        mock.patch.dict(
+            claude_cli.os.environ,
+            {"LOCALAPPDATA": str(cache), "XDG_CACHE_HOME": str(cache)},
+        ),
     ):
         return claude_cli.run(LOCAL, request, effort), process
 
@@ -259,7 +267,7 @@ class RunTest(unittest.TestCase):
         fresh = claude_cli.Request(
             None, "", [{"type": "text", "text": "问"}], search=False
         )
-        with self.assertRaises(streams.Gone):
+        with self.assertRaises(replies.Gone):
             run_remote(
                 [
                     result_event(
@@ -286,12 +294,12 @@ class RunTest(unittest.TestCase):
         )
         self.assertEqual((reply.refusal, reply.text), ("cyber", ""))
 
-        with self.assertRaises(streams.Truncated):
+        with self.assertRaises(replies.Truncated):
             run_remote(
                 [init_event("s1"), result_event(stop_reason="max_tokens", result="")],
                 fresh,
             )
-        with self.assertRaises(streams.Retryable):
+        with self.assertRaises(replies.Retryable):
             run_remote(
                 [
                     init_event("s1"),
@@ -315,7 +323,7 @@ class RunTest(unittest.TestCase):
                 ],
                 fresh,
             )
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
+        self.assertNotIsInstance(caught.exception, replies.Retryable)
         with self.assertRaisesRegex(RuntimeError, "401") as caught:
             run_remote(
                 [
@@ -329,60 +337,79 @@ class RunTest(unittest.TestCase):
                 ],
                 fresh,
             )
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
+        self.assertNotIsInstance(caught.exception, replies.Retryable)
 
-    def test_ssh_and_bootstrap_failures_distinguish_transient_from_permanent(
+    def test_ssh_and_bootstrap_failures_distinguish_before_and_after_init(
         self,
     ) -> None:
         fresh = claude_cli.Request(
             None, "", [{"type": "text", "text": "问"}], search=False
         )
-        with self.assertRaises(streams.Retryable):
-            run_remote([], fresh, returncode=255, stderr="Connection timed out")
-        with self.assertRaisesRegex(RuntimeError, "连接失败") as caught:
-            run_remote(
-                [],
-                fresh,
-                returncode=255,
-                stderr="user@example.invalid: Permission denied (publickey).",
-            )
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
-        with self.assertRaisesRegex(RuntimeError, "git 仓库") as caught:
-            run_remote([], fresh, returncode=73)
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
-        with self.assertRaisesRegex(RuntimeError, "非空") as caught:
-            run_remote([], fresh, returncode=74)
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
-        with self.assertRaisesRegex(RuntimeError, "127") as caught:
-            run_remote([], fresh, returncode=127, stderr="sh: claude: not found")
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
-        with self.assertRaises(streams.Retryable):
-            run_remote([init_event("s1")], fresh, returncode=1)
+        for code, stderr, clue in (
+            (
+                255,
+                "user@example.invalid: Permission denied (publickey).",
+                "Permission denied",
+            ),
+            (
+                claude_cli.BOOTSTRAP_EXIT,
+                "reader-testing: workdir /x is inside a git repository",
+                "git repository",
+            ),
+            (127, "sh: claude: not found", "not found"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, clue) as caught:
+                run_remote([], fresh, returncode=code, stderr=stderr)
+            self.assertNotIsInstance(caught.exception, replies.Retryable)
+        # Once claude emitted init, an exit with 70 or 255 is an interrupted claude run, not a bootstrap failure.
+        for code in (claude_cli.BOOTSTRAP_EXIT, 255, 1):
+            with self.assertRaises(replies.Retryable):
+                run_remote([init_event("s1")], fresh, returncode=code)
 
-    def test_local_workdir_rejects_git_repo_and_non_empty_directory(self) -> None:
+    def test_local_workdir_rejects_git_repo(self) -> None:
+        fresh = claude_cli.Request(
+            None, "", [{"type": "text", "text": "问"}], search=False
+        )
         with tempfile.TemporaryDirectory() as d:
             cache = Path(d)
-            workdir = cache / "reader-testing" / "claude"
-            workdir.mkdir(parents=True)
-            (workdir / "stray.txt").write_text("x")
-            with (
-                mock.patch.dict(
-                    claude_cli.os.environ,
-                    {"LOCALAPPDATA": str(cache), "XDG_CACHE_HOME": str(cache)},
-                ),
-                self.assertRaisesRegex(RuntimeError, "非空"),
-            ):
-                claude_cli._local_workdir()
-            (workdir / "stray.txt").unlink()
             (cache / ".git").mkdir()
             with (
+                mock.patch.object(claude_cli.shutil, "which", return_value="claude"),
+                mock.patch.object(cli.subprocess, "Popen") as popen,
                 mock.patch.dict(
                     claude_cli.os.environ,
                     {"LOCALAPPDATA": str(cache), "XDG_CACHE_HOME": str(cache)},
                 ),
                 self.assertRaisesRegex(RuntimeError, "git 仓库"),
             ):
-                claude_cli._local_workdir()
+                claude_cli.run(LOCAL, fresh, None)
+            popen.assert_not_called()
+
+
+class CliStreamTest(unittest.TestCase):
+    def test_early_exit_with_large_stdin_reports_exit_code_and_stderr(self) -> None:
+        events, code, stderr = cli.run_stream(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('boom\\n'); sys.exit(255)",
+            ],
+            "x" * (2 * 1024 * 1024) + "\n",
+        )
+        self.assertEqual((events, code, stderr.strip()), ([], 255, "boom"))
+
+    def test_stdout_written_before_reading_large_stdin_does_not_deadlock(self) -> None:
+        script = (
+            "import json, sys; "
+            "print(json.dumps({'pad': 'a' * 200000}), flush=True); "
+            "n = len(sys.stdin.read()); "
+            "print(json.dumps({'read': n}), flush=True)"
+        )
+        payload = "b" * (512 * 1024) + "\n"
+        events, code, stderr = cli.run_stream([sys.executable, "-c", script], payload)
+        self.assertEqual(
+            (code, stderr, len(events), events[-1]["read"]), (0, "", 2, len(payload))
+        )
 
 
 if __name__ == "__main__":

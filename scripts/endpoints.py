@@ -100,22 +100,12 @@ def load(explicit: str | None = None) -> dict[str, dict[str, Any]]:
             raise ConfigError(
                 f"{path} 里 endpoints.{name}.credentials_file 只用于 gemini-interactions 协议。"
             )
-        if "ssh" in entry and entry["ssh"] is not None:
-            if protocol != "claude-cli":
-                raise ConfigError(
-                    f"{path} 里 endpoints.{name}.ssh 只用于 claude-cli 协议。"
-                )
-            if not isinstance(entry["ssh"], str) or not entry["ssh"].strip():
-                raise ConfigError(f"{path} 里 endpoints.{name}.ssh 须为非空字符串。")
-        if "program" in entry and entry["program"] is not None:
-            if not is_cli:
-                raise ConfigError(
-                    f"{path} 里 endpoints.{name}.program 只用于 CLI 协议。"
-                )
-            if not isinstance(entry["program"], str) or not entry["program"].strip():
-                raise ConfigError(
-                    f"{path} 里 endpoints.{name}.program 须为非空字符串。"
-                )
+        if entry.get("ssh") and protocol != "claude-cli":
+            raise ConfigError(
+                f"{path} 里 endpoints.{name}.ssh 只用于 claude-cli 协议。"
+            )
+        if entry.get("program") and not is_cli:
+            raise ConfigError(f"{path} 里 endpoints.{name}.program 只用于 CLI 协议。")
     return found
 
 

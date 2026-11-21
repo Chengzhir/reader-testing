@@ -1,5 +1,3 @@
-# These tests check how models replays turns and downgrades them, which it does in private functions.
-# pyright: reportPrivateUsage=false
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,10 +7,11 @@ from unittest import mock
 import agy
 import claude_cli
 import models
+import replies
 import streams
 from endpoints import ApiProtocol, Entry, WireProtocol
 from models import Conversation, Turn
-from streams import Reply
+from replies import Reply
 
 BASE = "http://x/v1"
 PROTOCOLS: tuple[ApiProtocol, ...] = (
@@ -269,7 +268,7 @@ class SchemaTest(unittest.TestCase):
             ('{"n": "1"}', True),
             ("先说两句：{}", True),
         ):
-            with mock.patch.object(streams, "stream", return_value=Reply(text, {})):
+            with mock.patch.object(streams, "stream", return_value=Reply(text, ({},))):
                 if error:
                     with self.assertRaisesRegex(RuntimeError, "schema"):
                         models.send(entry("anthropic"), conv, None, schema=self.SCHEMA)
@@ -281,7 +280,7 @@ class SchemaTest(unittest.TestCase):
                         text,
                     )
         with mock.patch.object(
-            streams, "stream", return_value=Reply("", {}, refusal="cyber")
+            streams, "stream", return_value=Reply("", ({},), refusal="cyber")
         ):
             self.assertEqual(
                 models.send(entry("anthropic"), conv, None, schema=self.SCHEMA).refusal,
@@ -323,15 +322,12 @@ class AgyTest(unittest.TestCase):
             (request.conversation, request.instruction, request.tools),
             ("c1", "", agy.tools(True, False)),
         )
-        self.assertTrue(
-            text.startswith(
-                f"{models.CLI_LATER}{models.CLI_ANSWER}\n{models.CLI_ADDED}。\n"
-            )
-        )
+        self.assertIn("<history>", text)
         self.assertIn(
             '<turn index="1">\n<user>\nq2\n</user>\n<your_response>\n<thinking>\n克想\n</thinking>\n克答\n</your_response>\n</turn>',
             text,
         )
+        self.assertNotIn("甲答", text)
         self.assertIn(
             "<additional_instructions>\n追加\n</additional_instructions>", text
         )
@@ -350,10 +346,13 @@ class AgyTest(unittest.TestCase):
             (request.conversation, request.instruction, request.tools),
             (None, "规则\n\n追加", ("view_file", "search_web", "finish")),
         )
-        self.assertTrue(self.text(request).startswith(models.CLI_EARLIER))
+        self.assertIn("<history>", self.text(request))
         self.assertIn(
             "<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>",
             self.text(request),
+        )
+        self.assertTrue(
+            self.text(request).endswith("<current_turn>\nq2\n</current_turn>")
         )
         self.assertEqual(
             models.agy_request(
@@ -387,8 +386,8 @@ class AgyTest(unittest.TestCase):
         ) -> Reply:
             requests.append(request)
             if request.conversation:
-                raise streams.Gone("gone")
-            return Reply("答", {})
+                raise replies.Gone("gone")
+            return Reply("答", ({},))
 
         with mock.patch.object(agy, "run", fake):
             self.assertEqual(models.send(self.AGY, conv, None).text, "答")
@@ -432,7 +431,8 @@ class ClaudeCliTest(unittest.TestCase):
         self.assertEqual(
             (fresh.session, fresh.instruction, fresh.search), (None, "规则", False)
         )
-        self.assertTrue(fresh.content[0]["text"].startswith(models.CLI_EARLIER))
+        self.assertIn("<history>", fresh.content[0]["text"])
+        self.assertIn("克答", fresh.content[0]["text"])
 
     def test_inline_media_uses_anthropic_blocks_and_gone_session_rebuilds_once(
         self,
@@ -460,8 +460,8 @@ class ClaudeCliTest(unittest.TestCase):
             ) -> Reply:
                 requests.append(request)
                 if request.session:
-                    raise streams.Gone("gone")
-                return Reply("红", {})
+                    raise replies.Gone("gone")
+                return Reply("红", ({},))
 
             with mock.patch.object(claude_cli, "run", fake):
                 self.assertEqual(models.send(self.REMOTE, conv, "xhigh").text, "红")
@@ -505,10 +505,10 @@ class AsTextTest(unittest.TestCase):
         reply, bodies = self.send(
             conv,
             entry("anthropic"),
-            streams.Unverified("bad", 3),
-            streams.Unverified("bad", 1),
-            streams.Unverified("bad", 1),
-            Reply("ok", {}),
+            replies.Unverified("bad", 3),
+            replies.Unverified("bad", 1),
+            replies.Unverified("bad", 1),
+            Reply("ok", ({},)),
         )
         self.assertEqual((reply.text, len(bodies)), ("ok", 4))
         self.assertEqual(bodies[1]["messages"][1]["content"], SIGNED)
@@ -535,7 +535,7 @@ class AsTextTest(unittest.TestCase):
             [(True, True), (True, True)],
         )
         with self.assertRaises(RuntimeError):
-            self.send(conv, entry("anthropic"), streams.Unverified("bad", 1))
+            self.send(conv, entry("anthropic"), replies.Unverified("bad", 1))
 
     def test_with_an_added_instruction_every_claude_answer_goes_as_text(self) -> None:
         conv = Conversation(
@@ -549,7 +549,7 @@ class AsTextTest(unittest.TestCase):
             ],
         )
         self.send(
-            conv, entry("anthropic"), streams.Unverified("bad", 3), Reply("ok", {})
+            conv, entry("anthropic"), replies.Unverified("bad", 3), Reply("ok", ({},))
         )
         self.assertEqual(
             [t.get("as_text") for t in conv.turns if t["role"] == "assistant"],
@@ -573,8 +573,8 @@ class AsTextTest(unittest.TestCase):
         self.send(
             conv,
             entry("openai-responses"),
-            streams.Unverified("bad", "rs_2"),
-            Reply("ok", {}),
+            replies.Unverified("bad", "rs_2"),
+            Reply("ok", ({},)),
         )
         self.assertEqual(
             [t.get("as_text") for t in conv.turns if t["role"] == "assistant"],
@@ -585,8 +585,8 @@ class AsTextTest(unittest.TestCase):
         self,
     ) -> None:
         for error in (
-            streams.Gone("404"),
-            streams.Unverified("thought signature", None),
+            replies.Gone("404"),
+            replies.Unverified("thought signature", None),
         ):
             conv = Conversation(
                 "",
@@ -597,7 +597,7 @@ class AsTextTest(unittest.TestCase):
                 ],
             )
             _, bodies = self.send(
-                conv, entry("gemini-interactions"), error, Reply("ok", {})
+                conv, entry("gemini-interactions"), error, Reply("ok", ({},))
             )
             self.assertEqual(
                 (
@@ -617,9 +617,42 @@ class AsTextTest(unittest.TestCase):
                     ],
                 ),
                 entry("gemini-interactions"),
-                streams.Gone("404"),
-                streams.Gone("404"),
+                replies.Gone("404"),
+                replies.Gone("404"),
             )
+
+    def test_paused_turns_keep_each_call_s_usage_and_raise_when_pause_limit_is_exhausted(
+        self,
+    ) -> None:
+        conv = Conversation("", [user("q")])
+        first = Reply(
+            "前半",
+            ({"input_tokens": 10},),
+            raw=({"type": "text", "text": "前半"},),
+            paused=True,
+        )
+        second = Reply(
+            "后半",
+            ({"input_tokens": 20},),
+            raw=({"type": "text", "text": "后半"},),
+        )
+        reply, bodies = self.send(conv, entry("anthropic"), first, second)
+        self.assertEqual(
+            (reply.text, reply.usage, len(bodies)),
+            ("前半后半", ({"input_tokens": 10}, {"input_tokens": 20}), 2),
+        )
+        models.answered(conv, entry("anthropic"), reply)
+        self.assertEqual(
+            conv.turns[-1].get("usage"),
+            [{"input_tokens": 10}, {"input_tokens": 20}],
+        )
+
+        forever = [
+            Reply("半", ({},), raw=({"type": "text", "text": "半"},), paused=True)
+            for _ in range(models.PAUSES + 1)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "连续暂停"):
+            self.send(Conversation("", [user("q")]), entry("anthropic"), *forever)
 
 
 class PartTest(unittest.TestCase):

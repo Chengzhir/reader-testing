@@ -12,7 +12,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import anthropic
@@ -25,20 +25,25 @@ from google.genai._interactions import GeminiNextGenAPIClientError
 from google.oauth2.credentials import Credentials
 
 from endpoints import Entry
+from replies import (
+    BACKOFF,
+    RETRY_STATUSES,
+    Body,
+    Citation,
+    Event,
+    Gone,
+    Reply,
+    Retryable,
+    Truncated,
+    Unverified,
+    Usage,
+)
 
-type Event = dict[str, Any]
-type Usage = dict[str, Any]
-type Body = dict[str, Any]
-
-RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
 # A Google base URL: the host and API version, and for Agent Platform the project and location.
 GOOGLE_BASE = re.compile(
     r"(?P<host>https?://[^/]+)/(?P<version>v[^/]+)(?:/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+))?/?"
 )
-# Seconds to wait before each retry: either resending a failed request, or reconnecting to a background interaction
-# after a connection yielded no new event.
-BACKOFF = (10, 20, 40, 80, 160)
 # Seconds a connection may go without receiving a byte before it is treated as lost. Gemini may think for minutes
 # between events, but Google still sends a byte every few seconds during the pauses: in a 1219 s generation measured on
 # 2026-11-17, events were up to 290 s apart and this timeout never fired; another reading saw at most 40 s between
@@ -49,36 +54,9 @@ INTERACTION_IDLE = 120
 STREAM_IDLE = 1800
 
 
-class Retryable(Exception):
-    """The exchange failed in a way the same request can get past: the connection, a gateway, a cut stream, capacity."""
-
-
 class _Ended(Retryable):
     """Raised when Google ends a background interaction without an answer; reconnecting to the same interaction would
     return the same terminal state, so the request is sent again."""
-
-
-class Truncated(RuntimeError):
-    """The model stopped at the output limit, most often with its thinking; the same request tends to stop there again."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(
-            f"回答在输出上限处中断（{detail}），没有得到完整的回答。思考用掉了大部分输出时，用 --effort 调低推理强度后重发。"
-        )
-
-
-class Gone(Exception):
-    """The state a request continues from is no longer kept: an interaction at Google, a conversation in agy."""
-
-
-class Unverified(RuntimeError):
-    """The endpoint cannot verify a signature or an encrypted reasoning item the request handed back. where names the
-    rejected part: Claude's message index, the id of a Responses item, or None for Gemini's server-side state.
-    """
-
-    def __init__(self, detail: str, where: int | str | None) -> None:
-        super().__init__(detail)
-        self.where = where
 
 
 # The 400s an endpoint gives when it cannot read what was handed back of an earlier turn, as Anthropic's thinking
@@ -88,30 +66,6 @@ CLAUDE_UNVERIFIED = re.compile(
 )
 CLAUDE_MODIFIED = "blocks in the latest assistant message cannot be modified"
 RESPONSES_ITEM = re.compile(r"\b(rs_[A-Za-z0-9_]+)")
-
-
-@dataclass(frozen=True, slots=True)
-class Citation:
-    """A source the model cited; end is the character offset into Reply.text where the cited passage ends."""
-
-    end: int
-    url: str
-    title: str
-
-
-@dataclass(frozen=True, slots=True)
-class Reply:
-    text: str
-    usage: Usage
-    refusal: str | None = None
-    interaction_id: str | None = None
-    searches: int = 0
-    citations: tuple[Citation, ...] = ()
-    # The provider's own output, handed back with later turns: content blocks or output items.
-    raw: tuple[dict[str, Any], ...] = ()
-    paused: bool = False
-    # The readable thinking (Claude's summarized thinking, a reasoning summary, Gemini's thought summaries).
-    thinking: str = ""
 
 
 class _Parts:
@@ -127,12 +81,12 @@ class _Parts:
     def add(self, key: object, piece: str) -> None:
         self.pieces.setdefault(key, []).append(piece)
 
-    def cite(self, key: object, note: dict[str, Any], end: object = None) -> None:
+    def cite(self, key: object, note: dict[str, Any], end: int | None = None) -> None:
         if isinstance(url := note.get("url"), str):
             self.pieces.setdefault(key, [])
             self.marks.setdefault(key, []).append(
                 (
-                    end if isinstance(end, int) else None,
+                    end,
                     url,
                     str(note.get("title") or url),
                 )
@@ -202,7 +156,7 @@ def _read_responses(events: Iterable[Event]) -> Reply:
                 text, citations = parts.assemble()
                 return Reply(
                     text,
-                    response.get("usage") or {},
+                    (response.get("usage") or {},),
                     searches=searches,
                     citations=citations,
                     raw=tuple(response.get("output") or ()),
@@ -281,7 +235,7 @@ def _read_interactions(events: Iterable[Event]) -> Reply:
                 text, citations = parts.assemble()
                 return Reply(
                     text,
-                    interaction.get("usage") or {},
+                    (interaction.get("usage") or {},),
                     interaction_id=interaction.get("id", interaction_id),
                     searches=searches,
                     citations=citations,
@@ -370,7 +324,7 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
                 )
                 return Reply(
                     text,
-                    usage,
+                    (usage,),
                     refusal,
                     searches=searches,
                     citations=citations,
@@ -464,65 +418,94 @@ def _create(method: Callable[..., Any], body: Body) -> Any:
     return method(**known, **({"extra_body": extra} if extra else {}))
 
 
-def _sdk_events(entry: Entry, body: Body) -> Iterator[Event]:
+def _sdk_events(entry: Entry, body: Body, client: Any = None) -> Iterator[Event]:
     """The stream of a Claude or GPT request as event dicts."""
-    client = _sdk(entry, STREAM_IDLE)
+    sdk = _sdk(entry, STREAM_IDLE) if client is None else client
     method = (
-        client.messages.create
+        sdk.messages.create
         if entry["protocol"] == "anthropic"
-        else client.responses.create
+        else sdk.responses.create
     )
     for event in _create(method, body):
         yield event.to_dict()
 
 
-def _interaction_events(
-    entry: Entry, body: Body, on_start: Callable[[str], None] | None = None
-) -> Iterator[Event]:
-    """Yield the events of a background interaction, creating it and reconnecting from the last event_id whenever a
-    connection is cut or falls silent. Because Google replays the subsequent events that lack an event_id, leading
-    events that match those already received after that event_id are skipped. on_start receives the interaction id.
-    Since the generation continues at Google regardless of connection drops, the interaction is not created again;
-    after len(BACKOFF) + 1 consecutive connections that yield no new event, stop with an error naming the interaction.
-    """
-    client = _sdk(entry, INTERACTION_IDLE)
-    interaction_id: str | None = None
+@dataclass(slots=True)
+class _Cursor:
+    """Where a reading of a background interaction stands: the last event_id received, and the events after it that
+    carry none, which Google sends again on the next connection."""
+
     after: str | None = None
-    unmarked: list[Event] = []
+    unmarked: list[Event] = field(default_factory=lambda: list[Event]())
+
+    def new(self, events: Iterable[Any]) -> Iterator[Event]:
+        again = list(self.unmarked)
+        for event in events:
+            data: Event = event.to_dict()
+            if again and data == again[0]:
+                again.pop(0)
+                continue
+            again.clear()
+            if isinstance(mark := data.get("event_id"), str):
+                self.after, self.unmarked = mark, []
+            else:
+                self.unmarked.append(data)
+            yield data
+
+
+def _interaction_events(
+    entry: Entry,
+    body: Body,
+    on_start: Callable[[str], None] | None = None,
+    client: Any = None,
+) -> Iterator[Event]:
+    """Yield the events of a background interaction in two phases: create it, then reconnect from the last event_id
+    whenever a connection is cut or falls silent. Because Google replays unmarked events after that event_id, _Cursor
+    skips matching leading events. Since the generation continues at Google regardless of connection drops, the
+    interaction is not created again; non-retryable errors while reconnecting fail immediately without misreporting a
+    missing previous interaction, and after len(BACKOFF) + 1 consecutive connections that yield no new event, stop with
+    an error naming the interaction.
+    """
+    sdk = _sdk(entry, INTERACTION_IDLE) if client is None else client
+    cursor = _Cursor()
+    interaction_id: str | None = None
+    # Phase 1: until Google reports the interaction, a failure belongs to create() and propagates directly.
+    try:
+        for data in cursor.new(sdk.interactions.create(**body)):
+            interaction: dict[str, Any] = data.get("interaction") or {}
+            if (
+                interaction_id is None
+                and data.get("event_type") == "interaction.created"
+                and isinstance(created := interaction.get("id"), str)
+            ):
+                interaction_id = created
+                if on_start:
+                    on_start(f"interaction {created}")
+            yield data
+    except SDK_ERRORS:
+        if interaction_id is None:
+            raise
+    if interaction_id is None:
+        return
+    # Phase 2: the generation is running at Google; replace lost connections until a terminal event stops the reader.
     quiet = 0
-    opening: Callable[[], Iterable[Any]] = functools.partial(
-        client.interactions.create, **body
-    )
     while True:
-        again, fresh, cut = list(unmarked), False, None
+        fresh, cut = False, None
         try:
-            for event in opening():
-                data: Event = event.to_dict()
-                if again and data == again[0]:
-                    again.pop(0)
-                    continue
-                again.clear()
-                interaction: dict[str, Any] = data.get("interaction") or {}
-                if (
-                    interaction_id is None
-                    and data.get("event_type") == "interaction.created"
-                    and isinstance(created := interaction.get("id"), str)
-                ):
-                    interaction_id = created
-                    if on_start:
-                        on_start(f"interaction {created}")
-                if isinstance(mark := data.get("event_id"), str):
-                    after, unmarked = mark, []
-                else:
-                    unmarked.append(data)
+            for data in cursor.new(
+                sdk.interactions.get(
+                    interaction_id, stream=True, last_event_id=cursor.after
+                )
+            ):
                 fresh = True
                 yield data
         except SDK_ERRORS as e:
-            if interaction_id is None:
-                raise
+            # A non-retryable status on get(), 404 included, is this interaction's own error, not previous_interaction_id.
+            if not isinstance(failure := _failure(e), Retryable):
+                raise RuntimeError(
+                    f"读取后台 Interaction {interaction_id} 失败：{failure}"
+                ) from None
             cut = e
-        if interaction_id is None:
-            return
         quiet = 0 if fresh else quiet + 1
         if quiet > len(BACKOFF):
             reason = f"，最后一次报错：{type(cut).__name__}: {cut}" if cut else ""
@@ -531,9 +514,6 @@ def _interaction_events(
             )
         if quiet:
             time.sleep(BACKOFF[quiet - 1])
-        opening = functools.partial(
-            client.interactions.get, interaction_id, stream=True, last_event_id=after
-        )
 
 
 def _failure(error: Exception) -> Exception:
@@ -606,16 +586,24 @@ def stream(
 def _streamed(
     entry: Entry, body: Body, on_start: Callable[[str], None] | None
 ) -> Reply:
+    # Build the client before catching SDK_ERRORS so local config/credential file errors (e.g. FileNotFoundError) fail
+    # immediately rather than being retried as transient network OSErrors.
+    protocol = entry["protocol"]
+    if protocol in ("antigravity-cli", "claude-cli"):
+        raise ValueError(f"{protocol} 的轮次不由 streams.stream 发送")
+    client = _sdk(
+        entry, INTERACTION_IDLE if protocol == "gemini-interactions" else STREAM_IDLE
+    )
     try:
-        match entry["protocol"]:
+        match protocol:
             case "gemini-interactions":
-                return _read_interactions(_interaction_events(entry, body, on_start))
+                return _read_interactions(
+                    _interaction_events(entry, body, on_start, client)
+                )
             case "anthropic":
-                return _read_anthropic(_sdk_events(entry, body))
+                return _read_anthropic(_sdk_events(entry, body, client))
             case "openai-responses":
-                return _read_responses(_sdk_events(entry, body))
-            case "antigravity-cli" | "claude-cli":
-                raise ValueError(f"{entry['protocol']} 的轮次不由 streams.stream 发送")
+                return _read_responses(_sdk_events(entry, body, client))
     except SDK_ERRORS as e:
         raise _failure(e) from None
     except RefreshError as e:

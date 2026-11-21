@@ -13,11 +13,9 @@ the first turn that asks for anything.
 """
 
 import argparse
-import hashlib
 import json
 import mimetypes
 import re
-import shutil
 import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,10 +24,10 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import endpoints
 import models
-import streams
+import replies
 from endpoints import Entry
 from models import Conversation, Media, Segment
-from streams import Body, Usage
+from replies import Body, Usage
 
 END, CLOSE = "。！？!?", "”’」』）)\"'"
 # A Markdown image on a line of its own: ![alt](path "title").
@@ -166,6 +164,10 @@ class Step(TypedDict):
 class Declined(Exception):
     """Anthropic's classifier refused a step; the run stops there."""
 
+    def __init__(self, step: Step) -> None:
+        super().__init__()
+        self.step = step
+
 
 def sentences(par: str) -> list[str]:
     out: list[str] = []
@@ -247,14 +249,14 @@ def ask(
         reply = models.send(
             entry, conv, effort, advance=advance, schema=schema, on_retry=retried
         )
-    except (streams.Retryable, RuntimeError) as e:
+    except (replies.Retryable, RuntimeError) as e:
         raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
     # A refusal is reported, not worked around: changing the request is the caller's decision.
     if reply.refusal:
         conv.turns.pop()
-        return {"raw": "refusal", "refusal": reply.refusal}, [reply.usage]
+        return {"raw": "refusal", "refusal": reply.refusal}, list(reply.usage)
     models.answered(conv, entry, reply)
-    return json.loads(reply.text), [reply.usage]
+    return json.loads(reply.text), list(reply.usage)
 
 
 @dataclass
@@ -272,7 +274,7 @@ class Run:
         self.path.write_text(json.dumps(self.result, ensure_ascii=False, indent=1))
         self.conv.save(self.path.with_name(f"conv_{self.path.stem}.json"))
         if "refusal" in step["reply"]:
-            raise Declined()
+            raise Declined(step)
         return step
 
     def turn(
@@ -455,11 +457,11 @@ def notes_step(
     """Reads unit k from the notes, in calls of their own; lookup stays offered while it can show units the reader has
     not had back."""
     looked: list[int] = []
-    reasons: list[Any] = []
+    reasons: list[str] = []
     usage: list[Usage] = []
-    offered = True
+    limit = min(lookback, k - 1)
     while True:
-        budget = min(lookback, k - 1) - len(looked) if offered else 0
+        budget = limit - len(looked)
         prompt = notes_prompt(units, k, notes, looked, budget, cap, lookback, names)
         reply, used = ask(
             run.entry,
@@ -472,7 +474,7 @@ def notes_step(
         if budget and "result" in reply:
             reply = cast(Parsed, reply["result"])
         usage += used
-        if "lookback" not in reply or not budget:
+        if not budget or "lookback" not in reply:
             return {
                 "k": k,
                 "lookback": looked,
@@ -480,17 +482,16 @@ def notes_step(
                 "reply": reply,
                 "usage": usage,
             }
-        requested = reply["lookback"]
-        wanted = cast(list[Any], requested) if isinstance(requested, list) else []
-        grant = [
-            i
-            for i in dict.fromkeys(wanted)
-            if isinstance(i, int) and 1 <= i < k and i not in looked
-        ][:budget]
+        wanted: list[int] = reply["lookback"]
+        grant = [i for i in dict.fromkeys(wanted) if 1 <= i < k and i not in looked][
+            :budget
+        ]
         if grant:
             looked += grant
-            reasons.append(reply.get("why"))
-        offered = bool(grant)
+            reasons.append(reply["why"])
+        else:
+            # An empty or already-seen request withdraws the offer so the next call must submit the report.
+            limit = len(looked)
 
 
 def run_notes(
@@ -508,7 +509,7 @@ def run_notes(
         print(
             f"unit {k}/{len(units)} lookback={step.get('lookback') or '-'}", flush=True
         )
-        notes = [str(x)[:120] for x in step["reply"].get("notes", notes)][:cap]
+        notes = [note[:120] for note in step["reply"]["notes"]][:cap]
     # The notes reader has no text to cite by number, only what it remembers.
     lead = [
         (
@@ -524,23 +525,14 @@ def run_notes(
 def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
     """The units with each file replaced by a copy under a folder named by its content, so the saved conversation shows
     the reader what it read even after the original changes."""
-    out: list[Unit] = []
-    for unit in units:
-        if isinstance(unit, str):
-            out.append(unit)
-            continue
-        source = Path(unit.path)
-        target = (
-            store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
-        )
-        if not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-        out.append(Media(str(target.resolve()), unit.mime))
-    return out
+    return [
+        unit if isinstance(unit, str) else models.stored(unit, store) for unit in units
+    ]
 
 
 def run(a: argparse.Namespace) -> None:
+    if a.notes_cap < 0 or a.lookback < 0:
+        raise SystemExit("--notes-cap 与 --lookback 不能为负数。")
     entry = endpoints.endpoint(endpoints.load(a.config), a.endpoint, a.model)
     effort: str | None = (
         None if a.effort == "default" else a.effort or entry.get("effort")
@@ -590,8 +582,8 @@ def run(a: argparse.Namespace) -> None:
                 run_incremental(current, units, fields, key)
             case "notes":
                 run_notes(current, units, fields, key, a.notes_cap, a.lookback)
-    except Declined:
-        step = result["steps"][-1]
+    except Declined as e:
+        step = e.step
         where = (
             f"第 {step['k']} 个单元"
             if isinstance(step["k"], int)
@@ -778,5 +770,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, KeyError, ValueError) as e:
+    except (OSError, ValueError) as e:
         raise SystemExit(f"error: {e}")

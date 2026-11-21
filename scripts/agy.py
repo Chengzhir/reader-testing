@@ -19,7 +19,7 @@ from typing import Any
 
 import cli
 from endpoints import Entry
-from streams import Body, Event, Gone, Reply, Retryable
+from replies import Body, Event, Gone, Reply, Retryable
 
 AGENT = "reader-testing"
 # Where a file stands in the message, and what a turn that asks for a JSON schema ends with.
@@ -139,9 +139,8 @@ def run(
         )
 
         def on_event(event: Event) -> None:
-            if event.get("event") == "init" and isinstance(
-                started := event.get("conversation_id"), str
-            ):
+            if event.get("event") == "init":
+                started: str = event["conversation_id"]
                 if request.conversation and started != request.conversation:
                     raise Gone(f"agy 中未找到对话 {request.conversation}")
                 if on_start and not request.conversation:
@@ -190,7 +189,7 @@ def _reply(events: list[Event], request: Request, code: int, errors: str) -> Rep
         "tools": list(request.tools),
     }
     return Reply(
-        text, result.get("usage") or {}, searches=searches, raw=(conversation,)
+        text, (result.get("usage") or {},), searches=searches, raw=(conversation,)
     )
 
 

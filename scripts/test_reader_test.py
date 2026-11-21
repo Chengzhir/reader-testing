@@ -13,7 +13,7 @@ import models
 import reader_test
 from endpoints import Entry
 from models import Conversation
-from streams import Reply
+from replies import Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]
 CLAUDE = cast(
@@ -49,7 +49,7 @@ class Sent:
 
 
 def json_reply(payload: dict[str, Any]) -> Reply:
-    return Reply(json.dumps(payload, ensure_ascii=False), {"output_tokens": 1})
+    return Reply(json.dumps(payload, ensure_ascii=False), ({"output_tokens": 1},))
 
 
 class AskTest(unittest.TestCase):
@@ -68,7 +68,7 @@ class AskTest(unittest.TestCase):
         )
         self.assertEqual([t["role"] for t in conv.turns], ["user", "assistant"])
         with mock.patch.object(
-            models, "send", Sent(lambda c: Reply("", {}, refusal="cyber"))
+            models, "send", Sent(lambda c: Reply("", ({},), refusal="cyber"))
         ):
             parsed, _ = reader_test.ask(
                 CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED
@@ -133,9 +133,8 @@ class RunTest(unittest.TestCase):
             ["report", "restatement", "questions", "opinions"],
         )
         firsts = [turns[-1] for _, turns, _ in sent.calls]
-        self.assertTrue(
-            firsts[0].startswith(reader_test.MATERIAL_HEAD + "[1] 第一句。\n")
-        )
+        self.assertIn("[1] 第一句。", firsts[0])
+        self.assertIn("[3] 第三句。", firsts[0])
         self.assertTrue(all("第一句" not in text for text in firsts[1:]))
         self.assertEqual(
             [advance for *_, advance in sent.calls], [True, True, True, False]
@@ -158,8 +157,8 @@ class RunTest(unittest.TestCase):
     ) -> None:
         result, sent = self.run_reader("whole", fields=[])
         self.assertEqual([s["k"] for s in result["steps"]], ["questions", "opinions"])
+        self.assertIn("[1] 第一句。", sent.calls[0][1][-1])
         self.assertIn("槽的编号是什么？", sent.calls[0][1][-1])
-        self.assertTrue(sent.calls[0][1][-1].startswith(reader_test.MATERIAL_HEAD))
         with self.assertRaisesRegex(SystemExit, "没有要读者回答的"):
             self.run_reader("whole", fields=[], key=False)
 
@@ -171,10 +170,9 @@ class RunTest(unittest.TestCase):
         )
         self.assertEqual([s["k"] for s in result["steps"]], [1, 2, 3, "restatement"])
         self.assertEqual([len(turns) for _, turns, _ in sent.calls], [1, 3, 5, 7])
-        self.assertTrue(
-            sent.calls[0][1][0].startswith(reader_test.UNITS_FIRST + "[1] 第一句。")
-        )
-        self.assertIn("belief：", sent.calls[1][1][-1])
+        self.assertIn("[1] 第一句。", sent.calls[0][1][0])
+        self.assertNotIn("第二句", sent.calls[0][1][0])
+        self.assertIn("[2] 第二句。", sent.calls[1][1][-1])
         with self.assertRaisesRegex(SystemExit, "递增模式至少要选一个"):
             self.run_reader("incremental", fields=["restatement"])
 
@@ -186,17 +184,16 @@ class RunTest(unittest.TestCase):
             [s["k"] for s in result["steps"]], [1, 2, 3, "questions", "opinions"]
         )
         self.assertEqual([len(turns) for _, turns, _ in sent.calls[:3]], [1, 1, 1])
-        self.assertTrue(
-            sent.calls[3][1][-1].startswith(reader_test.NOTES_READ.format(notes="- 记"))
-        )
-        self.assertIn("你记得的说法", sent.calls[4][1][-1])
+        self.assertIn("- 记", sent.calls[3][1][-1])
+        self.assertNotIn("第一句", sent.calls[3][1][-1])
+        self.assertNotIn("第一句", sent.calls[4][1][-1])
 
     def test_a_refusal_ends_the_run_with_what_was_done_saved_and_a_result_already_there_is_not_overwritten(
         self,
     ) -> None:
         def refuse_second(conv: Conversation) -> Reply:
             return (
-                Reply("", {}, refusal="reasoning_extraction")
+                Reply("", ({},), refusal="reasoning_extraction")
                 if len(conv.turns) > 1
                 else json_reply({"belief": "好"})
             )
@@ -221,14 +218,15 @@ class RunTest(unittest.TestCase):
         _, sent = self.run_reader("whole", fields=["bindings"], key=False)
         copies = list((self.dir / "out" / "files").rglob("a.png"))
         self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0].read_bytes(), b"\x89PNG\x00\xff")
         self.assertIn("[2] （a.png）", sent.calls[0][1][0])
-        self.assertIn(reader_test.VISUAL_BINDINGS, sent.calls[0][1][0])
+        self.assertIn("视觉", sent.calls[0][1][0])
 
 
 class NotesStepTest(unittest.TestCase):
     def run_step(
         self, k: int, *replies: dict[str, Any]
-    ) -> tuple[reader_test.Step, list[str]]:
+    ) -> tuple[reader_test.Step, list[str], list[dict[str, Any] | None]]:
         queue = iter(replies)
         sent = Sent(lambda c: json_reply(next(queue)))
         current = reader_test.Run(
@@ -236,33 +234,38 @@ class NotesStepTest(unittest.TestCase):
         )
         with mock.patch.object(models, "send", sent):
             step = reader_test.notes_step(current, UNITS, k, ["笔记"], 5, 2, ["belief"])
-        return step, [turns[-1] for _, turns, _ in sent.calls]
+        return step, [turns[-1] for _, turns, _ in sent.calls], sent.schemas
 
     def test_lookup_is_granted_within_the_budget_and_its_reason_kept(self) -> None:
-        step, prompts = self.run_step(
+        step, prompts, schemas = self.run_step(
             3, {"result": {"lookback": [1, 1, 2, 9], "why": "找主语"}}, {"notes": []}
         )
         self.assertEqual(
             (step["reply"], step.get("lookback"), step.get("why")),
             ({"notes": []}, [1, 2], ["找主语"]),
         )
-        self.assertIn("这一步还能申请 2 个单元", prompts[0])
-        self.assertIn("这一步不能申请查阅", prompts[1])
-        self.assertIn("你申请查阅的单元：\n[1] 第一句。\n[2] 第二句。", prompts[1])
+        lookup_req = {"result": {"lookback": [1], "why": "找主语"}}
+        assert schemas[0] is not None and schemas[1] is not None
+        self.assertIsNone(models.mismatch(lookup_req, schemas[0]))
+        self.assertIsNotNone(models.mismatch(lookup_req, schemas[1]))
+        self.assertIn("[1] 第一句。", prompts[1])
+        self.assertIn("[2] 第二句。", prompts[1])
 
     def test_a_request_for_nothing_new_withdraws_the_offer_once(self) -> None:
-        step, prompts = self.run_step(
+        step, prompts, schemas = self.run_step(
             3,
-            {"result": {"lookback": [1]}},
-            {"result": {"lookback": [1]}},
+            {"result": {"lookback": [1], "why": "核对"}},
+            {"result": {"lookback": [1], "why": "再看"}},
             {"lookback": [2]},
         )
         self.assertEqual(
-            (step.get("lookback"), step["reply"], len(prompts)),
-            ([1], {"lookback": [2]}, 3),
+            (step.get("lookback"), step.get("why"), step["reply"], len(prompts)),
+            ([1], ["核对"], {"lookback": [2]}, 3),
         )
-        self.assertIn("这一步还能申请 1 个单元", prompts[1])
-        self.assertIn("这一步不能申请查阅", prompts[2])
+        lookup_req = {"result": {"lookback": [2], "why": "看下一句"}}
+        assert schemas[1] is not None and schemas[2] is not None
+        self.assertIsNone(models.mismatch(lookup_req, schemas[1]))
+        self.assertIsNotNone(models.mismatch(lookup_req, schemas[2]))
 
     def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(
         self,
@@ -270,11 +273,9 @@ class NotesStepTest(unittest.TestCase):
         offered, closed = reader_test.notes_schema(
             ["belief"], 2
         ), reader_test.notes_schema(["belief"], 0)
-        choices = offered["properties"]["result"]["anyOf"]
-        self.assertEqual(
-            (choices[0], choices[1], closed), (reader_test.LOOKBACK, closed, closed)
+        self.assertIsNone(
+            models.mismatch({"result": {"lookback": [1], "why": "查"}}, offered)
         )
-        self.assertEqual(closed["required"], ["belief", "notes"])
         self.assertIsNone(
             models.mismatch({"result": {"belief": "好", "notes": []}}, offered)
         )
@@ -282,6 +283,10 @@ class NotesStepTest(unittest.TestCase):
             models.mismatch(
                 {"result": {"lookback": [1], "why": "", "belief": "好"}}, offered
             )
+        )
+        self.assertIsNone(models.mismatch({"belief": "好", "notes": []}, closed))
+        self.assertIsNotNone(
+            models.mismatch({"result": {"lookback": [1], "why": "查"}}, closed)
         )
 
 

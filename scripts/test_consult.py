@@ -12,7 +12,7 @@ import consult
 import models
 from endpoints import Entry
 from models import Conversation, Turn
-from streams import Citation, Reply
+from replies import Citation, Reply
 
 GEMINI = {
     "protocol": "gemini-interactions",
@@ -138,7 +138,7 @@ class AskTest(unittest.TestCase):
             self.sent.append(
                 (entry["protocol"], entry["model"], effort, search, list(conv.turns))
             )
-            return reply or Reply("答", {}, interaction_id="i")
+            return reply or Reply("答", ({},), interaction_id="i")
 
         with (
             mock.patch.object(models, "send", send),
@@ -184,7 +184,9 @@ class AskTest(unittest.TestCase):
         self.ask("--model", "argon", "c", "m.md")
         self.assertEqual(Conversation.load(Path("conv_c.json")).model, "argon")
         with self.assertRaisesRegex(SystemExit, "安全分类器"):
-            self.ask("c", "m.md", reply=Reply("", {}, refusal="reasoning_extraction"))
+            self.ask(
+                "c", "m.md", reply=Reply("", ({},), refusal="reasoning_extraction")
+            )
         self.assertEqual(len(Conversation.load(Path("conv_c.json")).turns), 2)
 
     def test_an_attachment_goes_from_its_copy_and_the_reply_lists_its_sources(
@@ -198,7 +200,7 @@ class AskTest(unittest.TestCase):
             "m.md",
             "t.md",
             reply=Reply(
-                "答。", {}, citations=(Citation(2, "https://a.example/", "a"),)
+                "答。", ({},), citations=(Citation(2, "https://a.example/", "a"),)
             ),
         )
         segments = self.sent[0][4][-1].get("segments") or []

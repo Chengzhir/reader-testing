@@ -7,10 +7,11 @@ from typing import Any, cast
 from unittest import mock
 
 import models
+import replies
 import streams
 from endpoints import Entry, WireProtocol
 from models import Conversation, Turn
-from streams import Citation, Event, Reply
+from replies import Citation, Event, Reply
 
 BASE = "http://x/v1"
 
@@ -33,7 +34,7 @@ def entry(
 def sse(*events: Event) -> Callable[..., Iterator[Event]]:
     """A stand-in for streams._sdk_events that streams events."""
 
-    def fake(entry: Entry, body: dict[str, Any]) -> Iterator[Event]:
+    def fake(entry: Entry, body: dict[str, Any], client: Any = None) -> Iterator[Event]:
         yield from events
 
     return fake
@@ -130,7 +131,7 @@ class StreamTest(unittest.TestCase):
     ) -> None:
         for protocol in ENDINGS:
             for events in [(), (ENDINGS[protocol],)]:
-                with self.assertRaises(streams.Retryable):
+                with self.assertRaises(replies.Retryable):
                     read(protocol, *events)
 
     def test_an_answer_stopped_at_the_output_limit_is_reported_and_not_returned(
@@ -155,7 +156,7 @@ class StreamTest(unittest.TestCase):
             ],
         }
         for protocol, events in limits.items():
-            with self.assertRaises(streams.Truncated):
+            with self.assertRaises(replies.Truncated):
                 read(protocol, *events)
 
     def test_a_background_interaction_is_read_on_from_the_last_event_received_after_each_cut_or_silence(
@@ -200,7 +201,7 @@ class StreamTest(unittest.TestCase):
         )
         started: list[str] = []
         with (
-            google(interactions) as sdk,
+            google(interactions),
             mock.patch.object(streams.time, "sleep") as sleep,
         ):
             reply = streams.stream(
@@ -214,9 +215,8 @@ class StreamTest(unittest.TestCase):
             (1, [("ix", "e1"), ("ix", "e2"), ("ix", "e2"), ("ix", "e2")]),
         )
         self.assertEqual(
-            [c.args for c in sleep.call_args_list], [(streams.BACKOFF[0],)]
+            [c.args for c in sleep.call_args_list], [(replies.BACKOFF[0],)]
         )
-        self.assertEqual(sdk.call_args.args[1], streams.INTERACTION_IDLE)
 
     def test_connections_that_bring_no_new_event_stop_the_reading_without_creating_the_interaction_again(
         self,
@@ -227,7 +227,7 @@ class StreamTest(unittest.TestCase):
                 {"event_type": "interaction.created", "interaction": {"id": "ix"}},
                 refused,
             ],
-            *[refused] * (len(streams.BACKOFF) + 1),
+            *[refused] * (len(replies.BACKOFF) + 1),
         )
         with (
             google(interactions),
@@ -239,19 +239,58 @@ class StreamTest(unittest.TestCase):
             )
         self.assertEqual(
             (interactions.creates, len(interactions.gets)),
-            (1, len(streams.BACKOFF) + 1),
+            (1, len(replies.BACKOFF) + 1),
         )
         self.assertEqual(
-            [c.args[0] for c in sleep.call_args_list], list(streams.BACKOFF)
+            [c.args[0] for c in sleep.call_args_list], list(replies.BACKOFF)
         )
+
+    def test_a_non_retryable_status_while_reconnecting_fails_immediately_without_triggering_gone(
+        self,
+    ) -> None:
+        class NotFound(streams.GeminiNextGenAPIClientError):
+            status_code = 404
+
+        interactions = Interactions(
+            [
+                {"event_type": "interaction.created", "interaction": {"id": "ix"}},
+                streams.httpx2.ReadTimeout("timed out"),
+            ],
+            NotFound("interaction vanished"),
+        )
+        with (
+            google(interactions),
+            mock.patch.object(streams.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "Interaction ix") as caught,
+        ):
+            streams.stream(
+                entry("gemini-interactions"), {"previous_interaction_id": "prev"}
+            )
+        self.assertNotIsInstance(caught.exception, replies.Gone)
+        self.assertEqual((len(interactions.gets), sleep.call_count), (1, 0))
+
+    def test_a_missing_credentials_file_fails_immediately_without_being_retried(
+        self,
+    ) -> None:
+        missing = entry(
+            "gemini-interactions",
+            base_url="https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global",
+            api_key="",
+            credentials_file="/nonexistent/reader-testing-missing-adc.json",
+        )
+        with self.assertRaises(FileNotFoundError):
+            streams.stream(missing, {})
 
     def test_an_sdk_error_with_a_status_the_relay_may_not_return_again_is_retryable_and_others_are_not(
         self,
     ) -> None:
-        for code, kind in [(502, streams.Retryable), (403, RuntimeError)]:
+        for code, kind in [(502, replies.Retryable), (403, RuntimeError)]:
 
             def failing(
-                entry: Entry, body: dict[str, Any], code: int = code
+                entry: Entry,
+                body: dict[str, Any],
+                client: Any = None,
+                code: int = code,
             ) -> Iterator[Event]:
                 raise StatusError(code)
 
@@ -273,7 +312,7 @@ class StreamTest(unittest.TestCase):
                 },
                 ENDINGS["openai-responses"],
             )
-        self.assertNotIsInstance(caught.exception, streams.Retryable)
+        self.assertNotIsInstance(caught.exception, replies.Retryable)
 
     def test_a_404_is_a_gone_interaction_only_when_the_request_went_on_from_one(
         self,
@@ -282,7 +321,7 @@ class StreamTest(unittest.TestCase):
             status_code = 404
 
         for body, kind in (
-            ({"previous_interaction_id": "i1"}, streams.Gone),
+            ({"previous_interaction_id": "i1"}, replies.Gone),
             ({}, RuntimeError),
         ):
             with google(Interactions(NotFound("not found"))), self.assertRaises(kind):
@@ -295,7 +334,7 @@ class StreamTest(unittest.TestCase):
                     streams.TransportError("EOF occurred in violation of protocol")
                 )
             ),
-            self.assertRaisesRegex(streams.Retryable, "TransportError: EOF"),
+            self.assertRaisesRegex(replies.Retryable, "TransportError: EOF"),
         ):
             streams.stream(entry("gemini-interactions"), {})
 
@@ -382,23 +421,42 @@ class StreamTest(unittest.TestCase):
         class GoogleBad(streams.GeminiNextGenAPIClientError):
             status_code = 400
 
-        claude = streams._failure(
+        def fail_with(protocol: WireProtocol, exc: Exception) -> Exception:
+            if protocol == "gemini-interactions":
+                with google(Interactions(exc)):
+                    with self.assertRaises(Exception) as caught:
+                        streams.stream(entry(protocol), {})
+                    return caught.exception
+
+            def failing(
+                e: Entry, body: dict[str, Any], client: Any = None
+            ) -> Iterator[Event]:
+                raise exc
+
+            with mock.patch.object(streams, "_sdk_events", failing):
+                with self.assertRaises(Exception) as caught:
+                    streams.stream(entry(protocol), {})
+                return caught.exception
+
+        claude = fail_with(
+            "anthropic",
             StatusError(
                 400, "messages.3.content.0: Invalid `signature` in `thinking` block"
-            )
+            ),
         )
-        gpt = streams._failure(
-            OpenAIBad("The encrypted content for item rs_abc could not be verified.")
+        gpt = fail_with(
+            "openai-responses",
+            OpenAIBad("The encrypted content for item rs_abc could not be verified."),
         )
-        gemini = streams._failure(GoogleBad("Corrupted thought signature."))
-        self.assertEqual(
-            [getattr(e, "where", "-") for e in (claude, gpt, gemini)],
-            [3, "rs_abc", None],
+        gemini = fail_with(
+            "gemini-interactions", GoogleBad("Corrupted thought signature.")
         )
-        self.assertNotIsInstance(
-            streams._failure(StatusError(400, "messages.1: something else")),
-            streams.Unverified,
-        )
+        for err, expected in ((claude, 3), (gpt, "rs_abc"), (gemini, None)):
+            self.assertIsInstance(err, replies.Unverified)
+            assert isinstance(err, replies.Unverified)
+            self.assertEqual(err.where, expected)
+        other = fail_with("anthropic", StatusError(400, "messages.1: something else"))
+        self.assertNotIsInstance(other, replies.Unverified)
 
 
 class CitationTest(unittest.TestCase):
@@ -519,31 +577,47 @@ class GoogleClientTest(unittest.TestCase):
     def test_an_agent_platform_url_gives_a_vertex_client_and_an_ai_studio_url_a_keyed_one(
         self,
     ) -> None:
-        client = streams._client
-        client.cache_clear()
+        done: list[Event | Exception] = [
+            {
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "答"},
+            },
+            ENDINGS["gemini-interactions"],
+        ]
+
+        def make_client(**_: Any) -> SimpleNamespace:
+            return SimpleNamespace(interactions=Interactions(list(done)))
+
+        streams._client.cache_clear()
         with (
-            mock.patch.object(streams.genai, "Client") as made,
+            mock.patch.object(
+                streams.genai,
+                "Client",
+                side_effect=make_client,
+            ) as made,
             mock.patch.object(
                 streams.Credentials, "from_authorized_user_file", return_value="creds"
             ),
         ):
-            client(
-                "gemini-interactions",
-                "https://aiplatform.googleapis.com/v1/projects/p/locations/global",
-                "",
-                "adc.json",
-                "",
-                60,
+            streams.stream(
+                entry(
+                    "gemini-interactions",
+                    base_url="https://aiplatform.googleapis.com/v1/projects/p/locations/global",
+                    api_key="",
+                    credentials_file="adc.json",
+                ),
+                {},
             )
-            client(
-                "gemini-interactions",
-                "https://generativelanguage.googleapis.com/v1beta",
-                "k",
-                "",
-                "",
-                60,
+            streams.stream(
+                entry(
+                    "gemini-interactions",
+                    base_url="https://generativelanguage.googleapis.com/v1beta",
+                    api_key="k",
+                ),
+                {},
             )
-        client.cache_clear()
+        streams._client.cache_clear()
         vertex, keyed = made.call_args_list
         self.assertEqual(
             (
@@ -559,6 +633,9 @@ class GoogleClientTest(unittest.TestCase):
             ("k", "https://generativelanguage.googleapis.com", "v1beta"),
         )
         self.assertEqual(vertex.kwargs["http_options"].retry_options.attempts, 1)
+        self.assertEqual(
+            vertex.kwargs["http_options"].timeout, streams.INTERACTION_IDLE * 1000
+        )
 
 
 if __name__ == "__main__":

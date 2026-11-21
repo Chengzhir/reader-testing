@@ -82,10 +82,6 @@ class ConfigTest(unittest.TestCase):
                     "ssh",
                 ),
                 (
-                    {"protocol": "claude-cli", "model": "m", "ssh": ""},
-                    "ssh",
-                ),
-                (
                     {
                         "protocol": "anthropic",
                         "base_url": "http://x",

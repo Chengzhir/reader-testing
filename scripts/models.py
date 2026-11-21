@@ -13,8 +13,10 @@ an unsigned thought step for Gemini, and in a transcript ahead of the turn for C
 """
 
 import base64
+import hashlib
 import json
 import mimetypes
+import shutil
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -25,7 +27,16 @@ import agy
 import claude_cli
 import streams
 from endpoints import ApiProtocol, Entry
-from streams import Body, Citation, Reply, Usage
+from replies import (
+    BACKOFF,
+    Body,
+    Citation,
+    Gone,
+    Reply,
+    Retryable,
+    Unverified,
+    Usage,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +55,16 @@ class Media:
         if not mime:
             raise ValueError(f"无法从扩展名判断 {path} 的文件类型")
         return cls(str(path), mime)
+
+
+def stored(media: Media, store: Path) -> Media:
+    """A copy of media under a content-hashed folder keeping its filename, so saved turns read the bytes as sent."""
+    source = Path(media.path)
+    target = store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    return Media(str(target.resolve()), media.mime)
 
 
 type Piece = str | Media
@@ -499,19 +520,22 @@ def _cli_message(
 def _hosted(entry: Entry, conv: Conversation) -> _Hosted:
     """Splits a conversation at the endpoint's latest reusable answer for a CLI backend that keeps its own session."""
     *earlier, current = conv.turns
-    answers = [
-        i
+    reusable = [
+        (i, raw)
         for i, t in enumerate(earlier)
-        if t["role"] == "assistant" and _same_endpoint(t, entry) and t.get("raw")
+        if t["role"] == "assistant"
+        and _same_endpoint(t, entry)
+        and (raw := t.get("raw"))
     ]
-    if not answers:
+    if not reusable:
         return _Hosted(
             None,
             _instructions(conv),
             _cli_message(earlier, current, "", later=False),
         )
-    held: dict[str, Any] = (earlier[answers[-1]].get("raw") or [{}])[0]
-    later = earlier[answers[-1] + 1 :]
+    last, raw = reusable[-1]
+    held: dict[str, Any] = raw[0]
+    later = earlier[last + 1 :]
     added = "\n\n".join(
         s
         for t in [*later, current]
@@ -785,53 +809,62 @@ def send(
     on_start: Callable[[str], None] | None = None,
     on_retry: Callable[[int, Exception], None] | None = None,
 ) -> Reply:
-    """Answers the conversation's last user turn, in JSON that conforms to schema when one is given. Failures a later
-    attempt can get past are sent again after BACKOFF; a paused search turn is continued. Once per call, an interaction
-    Google no longer keeps or a conversation agy no longer has, or a part of an earlier turn the endpoint cannot verify,
-    sends the turns concerned as text, as the conversation sends them from then on. The answer is not added to the conversation: answered() does that.
+    """Answers the conversation's last user turn, in JSON that conforms to schema when one is given. A paused search
+    turn is continued up to PAUSES times; failures each call can recover from are handled in _answer(). The answer is
+    not added to the conversation: answered() does that.
     """
-    reply: Reply | None = None
-    rebuilt = False
-    for _ in range(PAUSES + 1):
-        attempt = 0
-        while True:
-            try:
-                part_reply = _attempt(
-                    entry,
-                    conv,
-                    effort,
-                    search,
-                    advance,
-                    reply if reply and reply.paused else None,
-                    schema,
-                    on_start,
-                )
-                break
-            except streams.Gone as e:
-                if rebuilt:
-                    raise RuntimeError(str(e)) from None
-                _send_as_text(conv, entry, None)
-                rebuilt = True
-            except streams.Unverified as e:
-                # Each part the endpoint names goes as text; the error stands once nothing more can.
-                if not _send_as_text(conv, entry, e.where):
-                    raise RuntimeError(str(e)) from None
-            except streams.Retryable as e:
-                if attempt >= len(streams.BACKOFF):
-                    raise
-                if on_retry:
-                    on_retry(attempt + 1, e)
-                time.sleep(streams.BACKOFF[attempt])
-                attempt += 1
-        if reply and reply.paused:
-            part_reply = _joined(reply, part_reply)
-        reply = part_reply
+
+    def answer(continuing: Reply | None) -> Reply:
+        return _answer(
+            entry, conv, effort, search, advance, continuing, schema, on_start, on_retry
+        )
+
+    reply = answer(None)
+    for _ in range(PAUSES):
         if not reply.paused:
-            if schema and not reply.refusal:
-                _conforming(reply, schema)
-            return reply
-    assert reply is not None
+            break
+        reply = _joined(reply, answer(reply))
+    if reply.paused:
+        raise RuntimeError(
+            f"服务端连续暂停 {PAUSES + 1} 次后回答仍未结束，没有得到完整的回答。"
+        )
+    if schema and not reply.refusal:
+        _conforming(reply, schema)
     return reply
+
+
+def _answer(
+    entry: Entry,
+    conv: Conversation,
+    effort: str | None,
+    search: bool,
+    advance: bool,
+    continuing: Reply | None,
+    schema: Body | None,
+    on_start: Callable[[str], None] | None,
+    on_retry: Callable[[int, Exception], None] | None,
+) -> Reply:
+    """One request and its recoveries. Each _send_as_text() returning True removes the answers it marked from its own
+    selection, so recoveries terminate within at most two steps per answer of this endpoint.
+    """
+    attempt = 0
+    while True:
+        try:
+            return _attempt(
+                entry, conv, effort, search, advance, continuing, schema, on_start
+            )
+        except (Gone, Unverified) as e:
+            if not _send_as_text(
+                conv, entry, e.where if isinstance(e, Unverified) else None
+            ):
+                raise RuntimeError(str(e)) from None
+        except Retryable as e:
+            if attempt >= len(BACKOFF):
+                raise
+            if on_retry:
+                on_retry(attempt + 1, e)
+            time.sleep(BACKOFF[attempt])
+            attempt += 1
 
 
 def _attempt(
@@ -937,11 +970,10 @@ def _joined(first: Reply, rest: Reply) -> Reply:
     citations = first.citations + tuple(
         Citation(c.end + offset, c.url, c.title) for c in rest.citations
     )
-    usage = {"iterations": [first.usage, rest.usage]}
     thinking = "\n\n".join(t for t in (first.thinking, rest.thinking) if t)
     return Reply(
         first.text + rest.text,
-        usage,
+        first.usage + rest.usage,
         rest.refusal,
         None,
         first.searches + rest.searches,
@@ -958,7 +990,7 @@ def answered(conv: Conversation, entry: Entry, reply: Reply) -> Turn:
         "role": "assistant",
         "text": reply.text,
         "origin": origin(entry),
-        "usage": [reply.usage],
+        "usage": list(reply.usage),
     }
     if reply.thinking:
         turn["thinking"] = reply.thinking

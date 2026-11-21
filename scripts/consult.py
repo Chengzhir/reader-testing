@@ -16,9 +16,7 @@ way, so the reader can be asked further. Attachments are sent from copies named 
 """
 
 import argparse
-import hashlib
 import re
-import shutil
 import sys
 import time
 import urllib.error
@@ -32,7 +30,7 @@ from typing import Any
 
 import endpoints
 import models
-import streams
+import replies
 from endpoints import Entry
 from models import Conversation, Media, Segment
 
@@ -46,12 +44,7 @@ REDIRECT = re.compile(
 
 def snapshot(path: str | Path, store: Path) -> Media:
     """A copy of the file under a folder named by its content; the copy keeps the file's name, which the model is shown."""
-    source = Path(path)
-    target = store / hashlib.sha256(source.read_bytes()).hexdigest()[:16] / source.name
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-    return Media.of(target.resolve())
+    return models.stored(Media.of(path), store)
 
 
 def segments(text: str, attachments: Iterable[Media]) -> list[Segment]:
@@ -84,7 +77,7 @@ def _target(entry: Entry, url: str) -> str:
 
 
 def resolve(
-    entry: Entry, citations: Iterable[streams.Citation], text: str
+    entry: Entry, citations: Iterable[replies.Citation], text: str
 ) -> dict[str, str]:
     """Google's grounding links are short-lived redirects; map each, cited or written in the answer, to the page it
     points at."""
@@ -101,7 +94,7 @@ def resolve(
 
 
 def with_sources(
-    text: str, citations: Iterable[streams.Citation], targets: dict[str, str]
+    text: str, citations: Iterable[replies.Citation], targets: dict[str, str]
 ) -> str:
     """Marks [n] after each cited passage and lists the sources, numbered by first citation."""
     numbers: dict[str, int] = {}
@@ -209,7 +202,7 @@ def main() -> None:
                 f"[retry {n}: {e}]", file=sys.stderr, flush=True
             ),
         )
-    except (streams.Retryable, RuntimeError) as e:
+    except (replies.Retryable, RuntimeError) as e:
         sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
     if reply.refusal:
         sys.exit(
@@ -229,7 +222,11 @@ def main() -> None:
             with_sources(reply.text, reply.citations, targets),
         )
     )
-    flat = {k: v for k, v in reply.usage.items() if isinstance(v, (int, float))}
+    flat: dict[str, int | float] = {}
+    for usage in reply.usage:
+        for k, v in usage.items():
+            if not isinstance(v, bool) and isinstance(v, (int, float)):
+                flat[k] = flat.get(k, 0) + v
     print(
         f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n"
     )
