@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-import models
 import reader_test
-from endpoints import Entry
-from models import Conversation
-from replies import Reply
+from reader_testing import models, schema
+from reader_testing.conversation import Conversation, Media
+from reader_testing.endpoints import Entry
+from reader_testing.replies import Reply
 
 UNITS = ["第一句。", "第二句。", "第三句。"]
 CLAUDE = cast(
@@ -246,8 +246,8 @@ class NotesStepTest(unittest.TestCase):
         )
         lookup_req = {"result": {"lookback": [1], "why": "找主语"}}
         assert schemas[0] is not None and schemas[1] is not None
-        self.assertIsNone(models.mismatch(lookup_req, schemas[0]))
-        self.assertIsNotNone(models.mismatch(lookup_req, schemas[1]))
+        self.assertIsNone(schema.mismatch(lookup_req, schemas[0]))
+        self.assertIsNotNone(schema.mismatch(lookup_req, schemas[1]))
         self.assertIn("[1] 第一句。", prompts[1])
         self.assertIn("[2] 第二句。", prompts[1])
 
@@ -264,8 +264,8 @@ class NotesStepTest(unittest.TestCase):
         )
         lookup_req = {"result": {"lookback": [2], "why": "看下一句"}}
         assert schemas[1] is not None and schemas[2] is not None
-        self.assertIsNone(models.mismatch(lookup_req, schemas[1]))
-        self.assertIsNotNone(models.mismatch(lookup_req, schemas[2]))
+        self.assertIsNone(schema.mismatch(lookup_req, schemas[1]))
+        self.assertIsNotNone(schema.mismatch(lookup_req, schemas[2]))
 
     def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(
         self,
@@ -274,19 +274,19 @@ class NotesStepTest(unittest.TestCase):
             ["belief"], 2
         ), reader_test.notes_schema(["belief"], 0)
         self.assertIsNone(
-            models.mismatch({"result": {"lookback": [1], "why": "查"}}, offered)
+            schema.mismatch({"result": {"lookback": [1], "why": "查"}}, offered)
         )
         self.assertIsNone(
-            models.mismatch({"result": {"belief": "好", "notes": []}}, offered)
+            schema.mismatch({"result": {"belief": "好", "notes": []}}, offered)
         )
         self.assertIsNotNone(
-            models.mismatch(
+            schema.mismatch(
                 {"result": {"lookback": [1], "why": "", "belief": "好"}}, offered
             )
         )
-        self.assertIsNone(models.mismatch({"belief": "好", "notes": []}, closed))
+        self.assertIsNone(schema.mismatch({"belief": "好", "notes": []}, closed))
         self.assertIsNotNone(
-            models.mismatch({"result": {"lookback": [1], "why": "查"}}, closed)
+            schema.mismatch({"result": {"lookback": [1], "why": "查"}}, closed)
         )
 
 
@@ -413,7 +413,7 @@ class SplitTest(unittest.TestCase):
                 units,
                 [
                     "第一句。",
-                    models.Media(str(image.resolve()), "image/png"),
+                    Media(str(image.resolve()), "image/png"),
                     "![远程](https://x.example/y.png)",
                 ],
             )

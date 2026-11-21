@@ -20,7 +20,7 @@ from pathlib import Path
 
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-import endpoints
+from reader_testing import endpoints
 
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 

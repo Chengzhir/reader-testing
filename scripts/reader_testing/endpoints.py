@@ -1,8 +1,8 @@
 """Model endpoints for the reader-testing scripts, read from one JSON config file.
 
-The config lists endpoints by name. Each entry says which wire protocol to speak and where; streams.py makes the
-calls through each provider's official SDK, agy.py runs the local Antigravity CLI, and claude_cli.py runs the
-Claude Code CLI locally or over SSH:
+The config lists endpoints by name. Each entry says which wire protocol to speak and where; backends/streams.py makes
+HTTP calls through each provider's official SDK, backends/agy.py runs the local Antigravity CLI, and
+backends/claude_cli.py runs the Claude Code CLI locally or over SSH:
   - "gemini-interactions": Google's Interactions API, at AI Studio (base_url .../v1beta, an API key) or at Agent
                            Platform (base_url .../v1beta1/projects/<project>/locations/<location>, OAuth credentials).
   - "openai-responses":    OpenAI Responses API or a relay that speaks it.
@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 
-SKILL_DIR = Path(__file__).resolve().parent.parent
+SKILL_DIR = Path(__file__).resolve().parents[2]
 
 type ApiProtocol = Literal["gemini-interactions", "openai-responses", "anthropic"]
 type CliProtocol = Literal["antigravity-cli", "claude-cli"]

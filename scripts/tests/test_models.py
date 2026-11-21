@@ -1,17 +1,16 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-import agy
-import claude_cli
-import models
-import replies
-import streams
-from endpoints import ApiProtocol, Entry, WireProtocol
-from models import Conversation, Turn
-from replies import Reply
+from reader_testing import conversation, models, replies, schema
+from reader_testing.backends import agy, claude_cli, streams, wire
+from reader_testing.conversation import Conversation, Media, Turn
+from reader_testing.endpoints import ApiProtocol, Entry, WireProtocol
+from reader_testing.replies import Reply
 
 BASE = "http://x/v1"
 PROTOCOLS: tuple[ApiProtocol, ...] = (
@@ -37,7 +36,7 @@ def entry(
 
 
 def user(text: str, system: str = "") -> Turn:
-    return models.user_turn([(text, False)], system)
+    return conversation.user_turn([(text, False)], system)
 
 
 def answer(
@@ -86,7 +85,7 @@ class ReplayTest(unittest.TestCase):
                 user("q4", system="追加"),
             ],
         )
-        body = models.body(entry("anthropic", model="m2"), conv, "high", search=False)
+        body = wire.body(entry("anthropic", model="m2"), conv, "high", search=False)
         messages = body["messages"]
         self.assertEqual(messages[1]["content"], SIGNED)
         self.assertEqual(
@@ -128,7 +127,7 @@ class ReplayTest(unittest.TestCase):
                 user("q3", system="追加"),
             ],
         )
-        body = models.body(entry("openai-responses"), conv, None, search=True)
+        body = wire.body(entry("openai-responses"), conv, None, search=True)
         self.assertEqual(body["input"][1:3], items)
         self.assertEqual(
             body["input"][4]["content"],
@@ -152,7 +151,7 @@ class ReplayTest(unittest.TestCase):
                 user("q3", system="追加"),
             ],
         )
-        body = models.body(
+        body = wire.body(
             entry("gemini-interactions", model="argon"), conv, "high", search=True
         )
         self.assertEqual(body["previous_interaction_id"], "i1")
@@ -174,7 +173,7 @@ class ReplayTest(unittest.TestCase):
     ) -> None:
         conv = Conversation("", [user("q")])
         claude_on, claude_off = (
-            models.body(entry("anthropic"), conv, None, search=s) for s in (True, False)
+            wire.body(entry("anthropic"), conv, None, search=s) for s in (True, False)
         )
         self.assertEqual(
             (claude_on["tools"], claude_off["tool_choice"]),
@@ -182,36 +181,35 @@ class ReplayTest(unittest.TestCase):
         )
         for protocol in ("openai-responses", "gemini-interactions"):
             on, off = (
-                models.body(entry(protocol), conv, None, search=s)
-                for s in (True, False)
+                wire.body(entry(protocol), conv, None, search=s) for s in (True, False)
             )
-            self.assertEqual(on["tools"], models.search_tools(protocol))
+            self.assertEqual(on["tools"], wire.search_tools(protocol))
             self.assertFalse(
                 {"tools", "tool_choice"} & set(off)
                 or "tool_choice" in off.get("generation_config", {})
             )
         self.assertNotIn(
             "tools",
-            models.body(entry("anthropic", search=False), conv, None, search=True),
+            wire.body(entry("anthropic", search=False), conv, None, search=True),
         )
         self.assertNotIn(
-            "thinking", models.body(entry("anthropic"), conv, None, search=False)
+            "thinking", wire.body(entry("anthropic"), conv, None, search=False)
         )
 
     def test_a_schema_goes_where_each_api_takes_it(self) -> None:
-        conv, schema = Conversation("", [user("q")]), {"type": "object"}
-        claude = models.body(
-            entry("anthropic"), conv, "high", search=False, schema=schema
+        conv, schema_obj = Conversation("", [user("q")]), {"type": "object"}
+        claude = wire.body(
+            entry("anthropic"), conv, "high", search=False, schema=schema_obj
         )
-        gpt = models.body(
-            entry("openai-responses"), conv, None, search=False, schema=schema
+        gpt = wire.body(
+            entry("openai-responses"), conv, None, search=False, schema=schema_obj
         )
-        gemini = models.body(
-            entry("gemini-interactions"), conv, None, search=False, schema=schema
+        gemini = wire.body(
+            entry("gemini-interactions"), conv, None, search=False, schema=schema_obj
         )
         self.assertEqual(
             claude["output_config"],
-            {"effort": "high", "format": {"type": "json_schema", "schema": schema}},
+            {"effort": "high", "format": {"type": "json_schema", "schema": schema_obj}},
         )
         self.assertEqual(
             gpt["text"],
@@ -219,14 +217,14 @@ class ReplayTest(unittest.TestCase):
                 "format": {
                     "type": "json_schema",
                     "name": "reply",
-                    "schema": schema,
+                    "schema": schema_obj,
                     "strict": True,
                 }
             },
         )
         self.assertEqual(
             gemini["response_format"],
-            {"type": "text", "mime_type": "application/json", "schema": schema},
+            {"type": "text", "mime_type": "application/json", "schema": schema_obj},
         )
 
 
@@ -250,14 +248,14 @@ class SchemaTest(unittest.TestCase):
     def test_a_value_is_checked_for_type_required_and_extra_properties_items_and_any_of(
         self,
     ) -> None:
-        self.assertIsNone(models.mismatch({"n": 1, "r": None, "v": ["a"]}, self.SCHEMA))
+        self.assertIsNone(schema.mismatch({"n": 1, "r": None, "v": ["a"]}, self.SCHEMA))
         for wrong in (
             {"n": True, "r": None, "v": True},
             {"n": 1, "v": True},
             {"n": 1, "r": "", "v": True, "x": 0},
             {"n": 1, "r": "", "v": [1]},
         ):
-            self.assertIsNotNone(models.mismatch(wrong, self.SCHEMA), wrong)
+            self.assertIsNotNone(schema.mismatch(wrong, self.SCHEMA), wrong)
 
     def test_an_answer_departing_from_the_schema_is_an_error_and_a_refusal_is_not_checked(
         self,
@@ -316,7 +314,7 @@ class AgyTest(unittest.TestCase):
                 user("q3", system="追加"),
             ],
         )
-        request = models.agy_request(self.AGY, conv, search=False, schema=None)
+        request = agy.request(self.AGY, conv, search=False, schema=None)
         text = self.text(request)
         self.assertEqual(
             (request.conversation, request.instruction, request.tools),
@@ -339,9 +337,7 @@ class AgyTest(unittest.TestCase):
         conv = Conversation(
             "规则", [user("q1", system="追加"), answer("anthropic", "克答"), user("q2")]
         )
-        request = models.agy_request(
-            self.AGY, conv, search=False, schema={"type": "object"}
-        )
+        request = agy.request(self.AGY, conv, search=False, schema={"type": "object"})
         self.assertEqual(
             (request.conversation, request.instruction, request.tools),
             (None, "规则\n\n追加", ("view_file", "search_web", "finish")),
@@ -355,7 +351,7 @@ class AgyTest(unittest.TestCase):
             self.text(request).endswith("<current_turn>\nq2\n</current_turn>")
         )
         self.assertEqual(
-            models.agy_request(
+            agy.request(
                 self.AGY, Conversation("规则", [user("q")]), False, None
             ).pieces,
             ["q"],
@@ -366,12 +362,12 @@ class AgyTest(unittest.TestCase):
             "规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2")]
         )
         with self.assertRaisesRegex(RuntimeError, "finish"):
-            models.agy_request(self.AGY, conv, search=True, schema={"type": "object"})
+            agy.request(self.AGY, conv, search=True, schema={"type": "object"})
         reader = Conversation(
             "规则", [user("q1"), self.held("c1", agy.tools(True, True)), user("q2")]
         )
         self.assertEqual(
-            models.agy_request(self.AGY, reader, search=True, schema=None).conversation,
+            agy.request(self.AGY, reader, search=True, schema=None).conversation,
             "c1",
         )
 
@@ -420,14 +416,12 @@ class ClaudeCliTest(unittest.TestCase):
         conv = Conversation(
             "规则", [user("q1"), self.held("s1", "ssh://devbox"), user("q2")]
         )
-        resumed = models.claude_cli_request(
-            self.REMOTE_SONNET, conv, search=True, schema=None
-        )
+        resumed = claude_cli.request(self.REMOTE_SONNET, conv, search=True, schema=None)
         self.assertEqual(
             (resumed.session, resumed.instruction, resumed.search), ("s1", "", True)
         )
         self.assertEqual(resumed.content, [{"type": "text", "text": "q2"}])
-        fresh = models.claude_cli_request(self.LOCAL, conv, search=False, schema=None)
+        fresh = claude_cli.request(self.LOCAL, conv, search=False, schema=None)
         self.assertEqual(
             (fresh.session, fresh.instruction, fresh.search), (None, "规则", False)
         )
@@ -445,9 +439,7 @@ class ClaudeCliTest(unittest.TestCase):
                 [
                     user("q1"),
                     self.held("s1", "ssh://devbox"),
-                    models.user_turn(
-                        [("看图", False), (models.Media.of(image), False)]
-                    ),
+                    conversation.user_turn([("看图", False), (Media.of(image), False)]),
                 ],
             )
             requests: list[claude_cli.Request] = []
@@ -641,7 +633,7 @@ class AsTextTest(unittest.TestCase):
             (reply.text, reply.usage, len(bodies)),
             ("前半后半", ({"input_tokens": 10}, {"input_tokens": 20}), 2),
         )
-        models.answered(conv, entry("anthropic"), reply)
+        conversation.answered(conv, entry("anthropic"), reply)
         self.assertEqual(
             conv.turns[-1].get("usage"),
             [{"input_tokens": 10}, {"input_tokens": 20}],
@@ -664,12 +656,11 @@ class PartTest(unittest.TestCase):
             note.write_text("文字", encoding="utf-8")
             image.write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff")
             kinds = {
-                protocol: models.part(models.Media.of(image), protocol)["type"]
+                protocol: wire.part(Media.of(image), protocol)["type"]
                 for protocol in PROTOCOLS
             }
             texts = {
-                models.part(models.Media.of(note), protocol)["text"]
-                for protocol in PROTOCOLS
+                wire.part(Media.of(note), protocol)["text"] for protocol in PROTOCOLS
             }
         self.assertEqual(
             kinds,
@@ -688,11 +679,25 @@ class PartTest(unittest.TestCase):
             for file in files:
                 file.write_text("+ 改动", encoding="utf-8")
             texts = {
-                models.part(models.Media.of(file), protocol)["text"]
+                wire.part(Media.of(file), protocol)["text"]
                 for file in files
                 for protocol in PROTOCOLS
             }
         self.assertEqual(texts, {"+ 改动"})
+
+    def test_cli_imports_do_not_load_http_sdks(self) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent
+        probe = (
+            "import sys; "
+            f"sys.path.insert(0, {str(scripts_dir)!r}); "
+            "from reader_testing import models; "
+            "bad = [m for m in ('reader_testing.backends.streams', 'anthropic', 'openai', 'google.genai') if m in sys.modules]; "
+            "assert not bad, bad"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", probe], capture_output=True, text=True
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
 
 if __name__ == "__main__":

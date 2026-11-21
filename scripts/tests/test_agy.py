@@ -5,10 +5,9 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-import agy
-import cli
-import replies
-from endpoints import Entry
+from reader_testing import replies
+from reader_testing.backends import agy, cli
+from reader_testing.endpoints import Entry
 
 ENTRY = cast(Entry, {"protocol": "antigravity-cli", "model": "gemini-4-neon"})
 

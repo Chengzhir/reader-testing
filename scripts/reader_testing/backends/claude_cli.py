@@ -24,9 +24,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import cli
-from endpoints import Entry
-from replies import RETRY_STATUSES, Body, Event, Gone, Reply, Retryable, Truncated
+from reader_testing.backends import cli, wire
+from reader_testing.conversation import Conversation, merged
+from reader_testing.endpoints import Entry
+from reader_testing.replies import (
+    RETRY_STATUSES,
+    Body,
+    Event,
+    Gone,
+    Reply,
+    Retryable,
+    Truncated,
+)
 
 SSH_OPTIONS = (
     "-T",
@@ -101,6 +110,24 @@ class _Summary:
     thinking: str
 
 
+def request(
+    entry: Entry, conv: Conversation, search: bool, schema: Body | None
+) -> Request:
+    """The last user turn for Claude Code CLI: inline Anthropic content blocks and per-turn web search toggle."""
+    split = cli.hosted(entry, conv)
+    content = [
+        wire.part(piece, "anthropic")
+        for piece, _ in merged((p, False) for p in split.message)
+    ]
+    return Request(
+        split.held["session_id"] if split.held is not None else None,
+        split.instruction,
+        content,
+        search and entry.get("search", True),
+        schema,
+    )
+
+
 def _local_workdir() -> Path:
     base = (
         Path(os.environ["LOCALAPPDATA"])
@@ -115,7 +142,7 @@ def _local_workdir() -> Path:
 
 def claude_args(
     entry: Entry,
-    request: Request,
+    req: Request,
     effort: str | None,
     new_session: str,
     *,
@@ -141,7 +168,7 @@ def claude_args(
     ]
     if effort:
         args += ["--effort", effort]
-    if request.search:
+    if req.search:
         args += [
             "--tools",
             "WebSearch,WebFetch",
@@ -150,12 +177,12 @@ def claude_args(
         ]
     else:
         args += ["--tools", ""]
-    if request.schema:
-        args += ["--json-schema", json.dumps(request.schema, ensure_ascii=False)]
-    if request.session:
+    if req.schema:
+        args += ["--json-schema", json.dumps(req.schema, ensure_ascii=False)]
+    if req.session:
         args += [
             "--resume",
-            request.session,
+            req.session,
             "--fork-session",
             "--session-id",
             new_session,
@@ -173,14 +200,14 @@ def _b64(text: str) -> str:
 
 def run(
     entry: Entry,
-    request: Request,
+    req: Request,
     effort: str | None,
     on_start: Callable[[str], None] | None = None,
 ) -> Reply:
     """Runs claude for one turn, locally or over SSH when entry names an 'ssh' destination."""
     new_session = str(uuid.uuid4())
     payload = json.dumps(
-        {"type": "user", "message": {"role": "user", "content": request.content}},
+        {"type": "user", "message": {"role": "user", "content": req.content}},
         ensure_ascii=False,
     )
     wanted = entry.get("program") or "claude"
@@ -189,7 +216,7 @@ def run(
     def on_event(event: Event) -> None:
         if (
             on_start
-            and not request.session
+            and not req.session
             and event.get("type") == "system"
             and event.get("subtype") == "init"
         ):
@@ -200,15 +227,15 @@ def run(
             raise RuntimeError(
                 "未找到 ssh 命令。请确认系统已安装 OpenSSH 客户端并加入 PATH。"
             )
-        remote_args = claude_args(entry, request, effort, new_session, program=wanted)
+        remote_args = claude_args(entry, req, effort, new_session, program=wanted)
         args_line = _b64(shlex.join(remote_args))
-        sys_line = _b64(request.instruction) if request.instruction else ""
+        sys_line = _b64(req.instruction) if req.instruction else ""
         events, code, errors = cli.run_stream(
             [ssh_bin, *SSH_OPTIONS, ssh_dest, f"sh -c '{REMOTE_BOOTSTRAP}'"],
             f"{args_line}\n{sys_line}\n{payload}\n",
             on_event=on_event,
         )
-        return _reply(events, request, code, errors, ssh_dest=ssh_dest, program=wanted)
+        return _reply(events, req, code, errors, ssh_dest=ssh_dest, program=wanted)
 
     if not (program := shutil.which(wanted)):
         raise RuntimeError(
@@ -217,12 +244,12 @@ def run(
     workdir = _local_workdir()
     with tempfile.TemporaryDirectory(prefix="reader-testing-claude-") as folder:
         prompt_file: Path | None = None
-        if request.instruction:
+        if req.instruction:
             prompt_file = Path(folder, "system.txt")
-            prompt_file.write_text(request.instruction)
+            prompt_file.write_text(req.instruction)
         args = claude_args(
             entry,
-            request,
+            req,
             effort,
             new_session,
             program=program,
@@ -234,7 +261,7 @@ def run(
             cwd=workdir,
             on_event=on_event,
         )
-    return _reply(events, request, code, errors, ssh_dest=None, program=wanted)
+    return _reply(events, req, code, errors, ssh_dest=None, program=wanted)
 
 
 def _format_reset(resets_at: int | float | None) -> str:
@@ -310,7 +337,7 @@ def _no_result_error(
 
 def _reply(
     events: list[Event],
-    request: Request,
+    req: Request,
     code: int,
     errors: str,
     *,
@@ -336,10 +363,10 @@ def _reply(
 
     if (
         result.get("is_error")
-        and request.session
+        and req.session
         and "no conversation found" in combined.lower()
     ):
-        raise Gone(f"claude 中未找到会话 {request.session}")
+        raise Gone(f"claude 中未找到会话 {req.session}")
 
     if summary.assistant_error == "max_output_tokens" or stop_reason == "max_tokens":
         raise Truncated(
@@ -377,7 +404,7 @@ def _reply(
             thinking=summary.thinking,
         )
 
-    if request.schema:
+    if req.schema:
         if (structured := result.get("structured_output")) is None:
             raise RuntimeError(
                 f"claude 本轮未返回结构化 JSON 输出；回答开头：{result_text[:200]!r}"

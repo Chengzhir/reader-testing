@@ -22,12 +22,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-import endpoints
-import models
-import replies
-from endpoints import Entry
-from models import Conversation, Media, Segment
-from replies import Body, Usage
+from reader_testing import conversation, endpoints, models, replies
+from reader_testing.conversation import Conversation, Media, Segment
+from reader_testing.endpoints import Entry
+from reader_testing.replies import Body, Usage
 
 END, CLOSE = "。！？!?", "”’」』）)\"'"
 # A Markdown image on a line of its own: ![alt](path "title").
@@ -244,7 +242,7 @@ def ask(
 ) -> tuple[Parsed, list[Usage]]:
     """Adds a user turn and gets its answer, given in JSON that conforms to schema, with the usage of the call. A
     refused turn leaves the conversation as it was."""
-    conv.turns.append(models.user_turn(segments))
+    conv.turns.append(conversation.user_turn(segments))
     try:
         reply = models.send(
             entry, conv, effort, advance=advance, schema=schema, on_retry=retried
@@ -255,7 +253,7 @@ def ask(
     if reply.refusal:
         conv.turns.pop()
         return {"raw": "refusal", "refusal": reply.refusal}, list(reply.usage)
-    models.answered(conv, entry, reply)
+    conversation.answered(conv, entry, reply)
     return json.loads(reply.text), list(reply.usage)
 
 
@@ -354,7 +352,7 @@ def ask_turns(run: Run, turns: Sequence[Asked], lead: Sequence[Segment] = ()) ->
     for i, (k, text, schema) in enumerate(turns):
         run.turn(
             k,
-            models.merged([*(lead if i == 0 else ()), (text, False)]),
+            conversation.merged([*(lead if i == 0 else ()), (text, False)]),
             schema,
             last=i == len(turns) - 1,
         )
@@ -386,7 +384,7 @@ def run_incremental(
         lead = [(UNITS_FIRST, False)] if k == 1 else []
         run.turn(
             k,
-            models.merged(
+            conversation.merged(
                 [
                     *lead,
                     *numbered(k, unit),
@@ -435,7 +433,10 @@ def notes_prompt(
             False,
         ),
     ]
-    return [(NOTES_HEAD.format(cap=cap, lookback=lookback), True), *models.merged(tail)]
+    return [
+        (NOTES_HEAD.format(cap=cap, lookback=lookback), True),
+        *conversation.merged(tail),
+    ]
 
 
 def notes_schema(names: Sequence[str], budget: int) -> Body:
@@ -526,7 +527,8 @@ def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
     """The units with each file replaced by a copy under a folder named by its content, so the saved conversation shows
     the reader what it read even after the original changes."""
     return [
-        unit if isinstance(unit, str) else models.stored(unit, store) for unit in units
+        unit if isinstance(unit, str) else conversation.stored(unit, store)
+        for unit in units
     ]
 
 

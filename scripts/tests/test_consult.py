@@ -9,10 +9,10 @@ from typing import Any, cast
 from unittest import mock
 
 import consult
-import models
-from endpoints import Entry
-from models import Conversation, Turn
-from replies import Citation, Reply
+from reader_testing import conversation, models
+from reader_testing.conversation import Conversation, Media, Turn
+from reader_testing.endpoints import Entry
+from reader_testing.replies import Citation, Reply
 
 GEMINI = {
     "protocol": "gemini-interactions",
@@ -49,7 +49,7 @@ class SnapshotTest(unittest.TestCase):
 
 class MessageTest(unittest.TestCase):
     def test_each_attachment_follows_its_name(self) -> None:
-        image = models.Media("C:/a/poster.png", "image/png")
+        image = Media("C:/a/poster.png", "image/png")
         self.assertEqual(
             consult.segments("问", [image]),
             [("问\n\n（附件：poster.png）\n", False), (image, False)],
@@ -166,7 +166,10 @@ class AskTest(unittest.TestCase):
     ) -> None:
         Conversation(
             "你是读者。",
-            [models.user_turn([("读", False)]), {"role": "assistant", "text": "好"}],
+            [
+                conversation.user_turn([("读", False)]),
+                {"role": "assistant", "text": "好"},
+            ],
             "claude",
             "m",
         ).save(Path("conv_r.json"))

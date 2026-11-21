@@ -8,10 +8,9 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-import claude_cli
-import cli
-import replies
-from endpoints import Entry
+from reader_testing import replies
+from reader_testing.backends import claude_cli, cli
+from reader_testing.endpoints import Entry
 
 LOCAL = cast(Entry, {"protocol": "claude-cli", "model": "claude-opus-5-5"})
 REMOTE = cast(

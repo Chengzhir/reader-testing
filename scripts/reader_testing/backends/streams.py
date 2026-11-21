@@ -24,8 +24,8 @@ from google.genai import types as genai_types
 from google.genai._interactions import GeminiNextGenAPIClientError
 from google.oauth2.credentials import Credentials
 
-from endpoints import Entry
-from replies import (
+from reader_testing.endpoints import Entry
+from reader_testing.replies import (
     BACKOFF,
     RETRY_STATUSES,
     Body,

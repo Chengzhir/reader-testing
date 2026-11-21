@@ -17,9 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import cli
-from endpoints import Entry
-from replies import Body, Event, Gone, Reply, Retryable
+from reader_testing.backends import cli
+from reader_testing.conversation import Conversation
+from reader_testing.conversation import Piece as ConvPiece
+from reader_testing.conversation import utf8
+from reader_testing.endpoints import Entry
+from reader_testing.replies import Body, Event, Gone, Reply, Retryable
 
 AGENT = "reader-testing"
 # Where a file stands in the message, and what a turn that asks for a JSON schema ends with.
@@ -51,11 +54,60 @@ def tools(search: bool, finish: bool) -> tuple[str, ...]:
     )
 
 
-def _agent(request: Request) -> str:
-    listed = "\n".join(f"  - {tool}" for tool in request.tools)
+def _pieces(pieces: Sequence[ConvPiece]) -> list[Piece]:
+    """Pieces as agy takes them: text, with a file of UTF-8 text as its text and any other file as a path to open."""
+    out: list[Piece] = []
+    for piece in pieces:
+        if isinstance(piece, str):
+            out.append(piece)
+        elif (text := utf8(Path(piece.path).read_bytes())) is not None:
+            out.append(text)
+        else:
+            out.append(Path(piece.path))
+    return out
+
+
+def request(
+    entry: Entry, conv: Conversation, search: bool, schema: Body | None
+) -> Request:
+    """The last user turn for agy. A conversation keeps the tools it was created with, so a new one gets search
+    whenever the endpoint can search, and finish when its first turn asks for a schema; a turn that needs a tool its
+    conversation lacks is an error, since a new conversation in its place would not have what the provider has cached
+    of the old one."""
+    searchable = entry.get("search", True)
+    split = cli.hosted(entry, conv)
+    pieces = _pieces(split.message)
+    if split.held is None:
+        return Request(
+            None,
+            split.instruction,
+            tools(searchable, schema is not None),
+            pieces,
+            schema,
+        )
+    if missing := [
+        tool
+        for tool in tools(search and searchable, schema is not None)
+        if tool not in split.held["tools"]
+    ]:
+        raise RuntimeError(
+            f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {split.held['conversation_id']} 创建时未启用上述工具；"
+            "agy 对话的工具在创建时确定，请新建对话重新开始。"
+        )
+    return Request(
+        split.held["conversation_id"],
+        "",
+        tuple(split.held["tools"]),
+        pieces,
+        schema,
+    )
+
+
+def _agent(req: Request) -> str:
+    listed = "\n".join(f"  - {tool}" for tool in req.tools)
     return (
         f"---\nname: {AGENT}\ndescription: Conversation from the reader-testing skill.\ntools:\n{listed}\nmainAgent: true\nsubagent: false\n"
-        f"inheritCustomizations: false\nexcludeDefaultComponents: true\n---\n{request.instruction}\n"
+        f"inheritCustomizations: false\nexcludeDefaultComponents: true\n---\n{req.instruction}\n"
     )
 
 
@@ -68,11 +120,11 @@ def _outside_repositories(workspace: Path) -> None:
     )
 
 
-def _message(request: Request, workspace: Path) -> str:
+def _message(req: Request, workspace: Path) -> str:
     """The message, each file copied into the workspace under its own name and named by its absolute path; agy's input
     takes text only."""
     text, copies = "", 0
-    for piece in request.pieces:
+    for piece in req.pieces:
         if isinstance(piece, str):
             text += piece
             continue
@@ -81,13 +133,13 @@ def _message(request: Request, workspace: Path) -> str:
         target.parent.mkdir(parents=True)
         shutil.copyfile(piece, target)
         text += FILE.format(path=target)
-    if request.schema:
+    if req.schema:
         text += FINISH
     return text
 
 
 def command(
-    entry: Entry, request: Request, effort: str | None, workspace: Path
+    entry: Entry, req: Request, effort: str | None, workspace: Path
 ) -> list[str]:
     wanted = entry.get("program") or "agy"
     if not (program := shutil.which(wanted)):
@@ -106,19 +158,19 @@ def command(
     ]
     if effort:
         args += ["--effort", effort]
-    if request.conversation:
+    if req.conversation:
         # A continued conversation keeps the workspace it was created in; the directory of this run is added to it.
-        args += ["--conversation", request.conversation, "--add-dir", str(workspace)]
+        args += ["--conversation", req.conversation, "--add-dir", str(workspace)]
     else:
         args += ["--agent", AGENT]
-    if request.schema:
-        args += ["--json-schema", json.dumps(request.schema, ensure_ascii=False)]
+    if req.schema:
+        args += ["--json-schema", json.dumps(req.schema, ensure_ascii=False)]
     return args
 
 
 def run(
     entry: Entry,
-    request: Request,
+    req: Request,
     effort: str | None,
     on_start: Callable[[str], None] | None = None,
 ) -> Reply:
@@ -128,34 +180,32 @@ def run(
     with tempfile.TemporaryDirectory(prefix="reader-testing-agy-") as folder:
         workspace = Path(folder)
         _outside_repositories(workspace)
-        if not request.conversation:
+        if not req.conversation:
             (workspace / ".agents" / "agents").mkdir(parents=True)
-            (workspace / ".agents" / "agents" / f"{AGENT}.md").write_text(
-                _agent(request)
-            )
+            (workspace / ".agents" / "agents" / f"{AGENT}.md").write_text(_agent(req))
         line = json.dumps(
-            {"event": "user", "message": {"content": _message(request, workspace)}},
+            {"event": "user", "message": {"content": _message(req, workspace)}},
             ensure_ascii=False,
         )
 
         def on_event(event: Event) -> None:
             if event.get("event") == "init":
                 started: str = event["conversation_id"]
-                if request.conversation and started != request.conversation:
-                    raise Gone(f"agy 中未找到对话 {request.conversation}")
-                if on_start and not request.conversation:
+                if req.conversation and started != req.conversation:
+                    raise Gone(f"agy 中未找到对话 {req.conversation}")
+                if on_start and not req.conversation:
                     on_start(f"agy conversation {started}")
 
         events, code, errors = cli.run_stream(
-            command(entry, request, effort, workspace),
+            command(entry, req, effort, workspace),
             line + "\n",
             cwd=workspace,
             on_event=on_event,
         )
-        return _reply(events, request, code, errors)
+        return _reply(events, req, code, errors)
 
 
-def _reply(events: list[Event], request: Request, code: int, errors: str) -> Reply:
+def _reply(events: list[Event], req: Request, code: int, errors: str) -> Reply:
     result: dict[str, Any] | None = next(
         (e["result"] for e in events if e.get("event") == "result"), None
     )
@@ -171,7 +221,7 @@ def _reply(events: list[Event], request: Request, code: int, errors: str) -> Rep
     if result.get("status") != "SUCCESS":
         raise _failure(str(result.get("error") or result.get("status")), steps)
     searches = sum(step.get("tool_name") == "search_web" for step in steps)
-    if request.schema:
+    if req.schema:
         # A result keeps the structured output of an earlier turn when this one did not call finish.
         if not any(step.get("step_type") == "finish" for step in steps):
             raise RuntimeError(
@@ -186,7 +236,7 @@ def _reply(events: list[Event], request: Request, code: int, errors: str) -> Rep
         raise RuntimeError(f"agy 返回的回答缺少正文；标准错误输出：{cli.tail(errors)}")
     conversation = {
         "conversation_id": result["conversation_id"],
-        "tools": list(request.tools),
+        "tools": list(req.tools),
     }
     return Reply(
         text, (result.get("usage") or {},), searches=searches, raw=(conversation,)

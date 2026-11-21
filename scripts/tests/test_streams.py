@@ -6,12 +6,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
-import models
-import replies
-import streams
-from endpoints import Entry, WireProtocol
-from models import Conversation, Turn
-from replies import Citation, Event, Reply
+from reader_testing import conversation, models, replies
+from reader_testing.backends import streams
+from reader_testing.conversation import Conversation, Turn
+from reader_testing.endpoints import Entry, WireProtocol
+from reader_testing.replies import Citation, Event, Reply
 
 BASE = "http://x/v1"
 
@@ -102,7 +101,7 @@ def read(protocol: WireProtocol, *events: Event) -> Reply:
 
 
 def user(text: str) -> Turn:
-    return models.user_turn([(text, False)])
+    return conversation.user_turn([(text, False)])
 
 
 ENDINGS: dict[WireProtocol, Event] = {

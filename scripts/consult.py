@@ -28,11 +28,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-import endpoints
-import models
-import replies
-from endpoints import Entry
-from models import Conversation, Media, Segment
+from reader_testing import conversation, endpoints, models, replies
+from reader_testing.conversation import Conversation, Media, Segment
+from reader_testing.endpoints import Entry
 
 RULES = Path(__file__).resolve().parent.parent / "rules"
 REDIRECT_TIMEOUT = 10
@@ -44,7 +42,7 @@ REDIRECT = re.compile(
 
 def snapshot(path: str | Path, store: Path) -> Media:
     """A copy of the file under a folder named by its content; the copy keeps the file's name, which the model is shown."""
-    return models.stored(Media.of(path), store)
+    return conversation.stored(Media.of(path), store)
 
 
 def segments(text: str, attachments: Iterable[Media]) -> list[Segment]:
@@ -52,7 +50,7 @@ def segments(text: str, attachments: Iterable[Media]) -> list[Segment]:
     out: list[Segment] = [(text, False)]
     for media in attachments:
         out += [(f"\n\n（附件：{Path(media.path).name}）\n", False), (media, False)]
-    return models.merged(out)
+    return conversation.merged(out)
 
 
 class _Stay(urllib.request.HTTPRedirectHandler):
@@ -187,7 +185,9 @@ def main() -> None:
         conv.endpoint, conv.model = name, entry["model"]
     files = [snapshot(f, out / "consult_attachments") for f in a.attachments]
     conv.turns.append(
-        models.user_turn(segments(Path(a.message).read_text(), files), system=added)
+        conversation.user_turn(
+            segments(Path(a.message).read_text(), files), system=added
+        )
     )
     started = time.time()
     try:
@@ -209,7 +209,7 @@ def main() -> None:
             f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
             "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。"
         )
-    models.answered(conv, entry, reply)
+    conversation.answered(conv, entry, reply)
     out.mkdir(parents=True, exist_ok=True)
     conv.save(conv_path)
     reply_path = (

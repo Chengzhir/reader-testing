@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import endpoints
+from reader_testing import endpoints
 
 
 class ConfigTest(unittest.TestCase):
