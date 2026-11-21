@@ -19,7 +19,7 @@
 - 使用官方接口时，`base_url` 用示例文件里的地址，`api_key` 填在对应平台（Google AI Studio、Claude Console 或 OpenAI Platform）申请的密钥。
 - 使用 Google Cloud 的 Agent Platform（原 Vertex AI）时，`base_url` 里的 `your-project-id` 换成自己的项目 ID。Agent Platform 的 Interactions API 只接受 OAuth：`protocol` 填 `gemini-interactions` 时，`credentials_file` 填存放 OAuth 凭据的文件路径，凭据按下一段的步骤生成。
 - 使用中转站时，`protocol` 选中转站支持的协议（多数中转站支持 `openai-responses` 或 `anthropic`），`base_url` 填中转站给出的地址，`model` 填中转站上的模型名。中转站不执行服务商自己的联网搜索时，在条目里加 `"search": false`。
-- 使用本机的 Antigravity CLI（`agy`）时，`protocol` 填 `antigravity-cli`，不填 `base_url` 与密钥；先在终端中运行一次 `agy` 完成登录，脚本使用 `agy` 已登录的账号。`model` 填 `agy models` 列出的模型名，若名称以推理强度结尾则去掉该后缀，并将推理强度填入 `effort`。
+- 使用本机的 Antigravity CLI（`agy`）时，`protocol` 填 `antigravity-cli`，不填 `base_url` 与密钥；先在终端中运行一次 `agy` 完成登录，脚本使用 `agy` 已登录的账号。`model` 填 `agy models` 列出的模型名，若名称以推理强度结尾则去掉该后缀，并将推理强度填入 `effort`。Antigravity CLI 同时提供 Gemini 与 Claude 模型，示例文件为 Gemini 与 Claude 各设一个接口，接口名分别为 `agy-gemini` 与 `agy-claude`。
 - 所在网络无法访问某个接口时，在这个接口的条目里填写 `proxy`。
 
 密钥可以直接写在 `api_key`，也可以放在单独的文件里，用 `api_key_file` 指向它。`reader-testing.json` 已列入 `.gitignore`，不要公开或分发这个文件。
@@ -32,7 +32,7 @@
 
 发布状态为“测试”时，Google 发出的刷新令牌 7 天后失效，失效以后脚本提示重新运行 `google_oauth.py`。把应用发布为正式状态后重新授权，刷新令牌就没有这个期限。已经装有 gcloud 的，也可以把 `credentials_file` 指向 `gcloud auth application-default login` 写出的文件，两者格式相同。凭据文件里有客户端密钥与刷新令牌，与 API 密钥一样不要公开。
 
-至少配置两家公司的模型：技能要求读者至少来自两个模型族。
+至少配置两家公司的模型：技能要求读者至少来自两个模型族。只用 Antigravity CLI 时，`agy-gemini` 与 `agy-claude` 两个接口即可满足这项要求。
 
 ## 检查配置
 
