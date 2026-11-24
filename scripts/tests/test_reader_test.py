@@ -78,7 +78,7 @@ class AskTest(unittest.TestCase):
 
 KEY: reader_test.Key = {
     "questions": [{"q": "槽的编号是什么？", "a": "数组下标"}],
-    "open_questions": [{"q": "还有什么想说的？"}],
+    "open_questions": [{"q": "槽编号从 0 开始对排查有什么影响？"}],
 }
 
 
@@ -94,9 +94,11 @@ class RunTest(unittest.TestCase):
         mode: str,
         fields: list[str] | None = None,
         key: bool = True,
+        no_open_questions: bool = False,
         answer: Callable[[Conversation], Reply | Exception] = lambda c: json_reply(
             {"belief": "好", "notes": ["记"]}
         ),
+        stdout: io.StringIO | None = None,
     ) -> tuple[dict[str, Any], Sent]:
         sent = Sent(answer)
         args = reader_test.argparse.Namespace(
@@ -107,6 +109,7 @@ class RunTest(unittest.TestCase):
             mode=mode,
             fields=fields,
             key=str(self.dir / "key.json") if key else None,
+            no_open_questions=no_open_questions,
             units=str(self.dir / "units.json"),
             persona=str(self.dir / "persona.txt"),
             out=str(self.dir / "out"),
@@ -119,7 +122,7 @@ class RunTest(unittest.TestCase):
                 reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)
             ),
             mock.patch.object(dispatch, "send", sent),
-            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stdout(stdout or io.StringIO()),
         ):
             reader_test.run(args)
         return json.loads((self.dir / "out" / f"{mode}-m.json").read_text()), sent
@@ -127,40 +130,88 @@ class RunTest(unittest.TestCase):
     def test_whole_reading_gives_the_material_with_the_first_turn_and_asks_each_kind_of_question_in_a_turn_of_its_own(
         self,
     ) -> None:
-        result, sent = self.run_reader("whole")
+        out = io.StringIO()
+        result, sent = self.run_reader("whole", stdout=out)
         self.assertEqual(
             [s["k"] for s in result["steps"]],
-            ["report", "restatement", "questions", "opinions"],
+            ["report", "restatement", "questions", "opinions", "general_open"],
+        )
+        self.assertIn(
+            "turns: report, restatement, questions, opinions, general_open",
+            out.getvalue(),
         )
         firsts = [turns[-1] for _, turns, _ in sent.calls]
         self.assertIn("[1] 第一句。", firsts[0])
         self.assertIn("[3] 第三句。", firsts[0])
         self.assertTrue(all("第一句" not in text for text in firsts[1:]))
+        self.assertNotIn("没有标准答案", firsts[3])
+        self.assertNotIn("按你自己的知识、立场与目的", firsts[3])
+        self.assertIn(reader_test.GENERAL_OPEN_AFTER, firsts[4])
         self.assertEqual(
-            [advance for *_, advance in sent.calls], [True, True, True, False]
+            [advance for *_, advance in sent.calls], [True, True, True, True, False]
         )
         self.assertEqual({system for system, *_ in sent.calls}, {"你是读者。"})
         self.assertEqual(
             sent.schemas[1:],
-            [reader_test.RESTATED, reader_test.ANSWERED, reader_test.OPINED],
+            [
+                reader_test.RESTATED,
+                reader_test.ANSWERED,
+                reader_test.OPINED,
+                reader_test.GENERAL_OPINED,
+            ],
         )
         self.assertEqual(
             list((sent.schemas[0] or {})["properties"]), list(reader_test.WHOLE_FIELDS)
         )
+        self.assertEqual(
+            result["open_questions"], ["槽编号从 0 开始对排查有什么影响？"]
+        )
+        self.assertEqual(result["general_open"], reader_test.GENERAL_OPEN_AFTER)
         saved = Conversation.load(self.dir / "out" / "conv_whole-m.json")
         self.assertEqual(
-            (len(saved.turns), saved.endpoint, saved.model), (8, "claude", "m")
+            (len(saved.turns), saved.endpoint, saved.model), (10, "claude", "m")
         )
 
-    def test_a_whole_reader_with_no_fields_gets_the_material_with_the_questions(
+    def test_a_whole_reader_with_no_fields_asks_questions_and_default_general_open(
         self,
     ) -> None:
         result, sent = self.run_reader("whole", fields=[])
-        self.assertEqual([s["k"] for s in result["steps"]], ["questions", "opinions"])
+        self.assertEqual(
+            [s["k"] for s in result["steps"]], ["questions", "opinions", "general_open"]
+        )
         self.assertIn("[1] 第一句。", sent.calls[0][1][-1])
         self.assertIn("槽的编号是什么？", sent.calls[0][1][-1])
+
+    def test_general_open_alone_runs_by_default_without_key_and_can_be_disabled(
+        self,
+    ) -> None:
+        result, sent = self.run_reader("whole", fields=[], key=False)
+        self.assertEqual([s["k"] for s in result["steps"]], ["general_open"])
+        self.assertEqual(result["open_questions"], [])
+        self.assertEqual(result["general_open"], reader_test.GENERAL_OPEN_ALONE)
+        self.assertIn(reader_test.GENERAL_OPEN_ALONE, sent.calls[0][1][0])
+        self.assertNotIn("还有什么想法", sent.calls[0][1][0])
         with self.assertRaisesRegex(SystemExit, "没有要读者回答的"):
-            self.run_reader("whole", fields=[], key=False)
+            self.run_reader("whole", fields=[], key=False, no_open_questions=True)
+
+    def test_no_open_questions_conflicts_with_nonempty_open_questions_only(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(SystemExit, "--no-open-questions"):
+            self.run_reader("whole", no_open_questions=True)
+        (self.dir / "key.json").write_text(
+            json.dumps(
+                {
+                    "questions": [{"q": "槽的编号是什么？", "a": "数组下标"}],
+                    "open_questions": [],
+                },
+                ensure_ascii=False,
+            )
+        )
+        result, _ = self.run_reader("whole", fields=[], no_open_questions=True)
+        self.assertEqual([s["k"] for s in result["steps"]], ["questions"])
+        self.assertEqual(result["open_questions"], [])
+        self.assertIsNone(result["general_open"])
 
     def test_an_incremental_reader_reads_in_one_conversation_and_needs_a_unit_field(
         self,
@@ -168,8 +219,10 @@ class RunTest(unittest.TestCase):
         result, sent = self.run_reader(
             "incremental", fields=["belief", "restatement"], key=False
         )
-        self.assertEqual([s["k"] for s in result["steps"]], [1, 2, 3, "restatement"])
-        self.assertEqual([len(turns) for _, turns, _ in sent.calls], [1, 3, 5, 7])
+        self.assertEqual(
+            [s["k"] for s in result["steps"]], [1, 2, 3, "restatement", "general_open"]
+        )
+        self.assertEqual([len(turns) for _, turns, _ in sent.calls], [1, 3, 5, 7, 9])
         self.assertIn("[1] 第一句。", sent.calls[0][1][0])
         self.assertNotIn("第二句", sent.calls[0][1][0])
         self.assertIn("[2] 第二句。", sent.calls[1][1][-1])
@@ -181,12 +234,16 @@ class RunTest(unittest.TestCase):
     ) -> None:
         result, sent = self.run_reader("notes", fields=["belief"])
         self.assertEqual(
-            [s["k"] for s in result["steps"]], [1, 2, 3, "questions", "opinions"]
+            [s["k"] for s in result["steps"]],
+            [1, 2, 3, "questions", "opinions", "general_open"],
         )
         self.assertEqual([len(turns) for _, turns, _ in sent.calls[:3]], [1, 1, 1])
         self.assertIn("- 记", sent.calls[3][1][-1])
         self.assertNotIn("第一句", sent.calls[3][1][-1])
         self.assertNotIn("第一句", sent.calls[4][1][-1])
+        self.assertNotIn("第一句", sent.calls[5][1][-1])
+        with self.assertRaisesRegex(SystemExit, "笔记模式没有要读者报告的内容"):
+            self.run_reader("notes", fields=[], key=False, no_open_questions=True)
 
     def test_a_refusal_ends_the_run_with_what_was_done_saved_and_a_result_already_there_is_not_overwritten(
         self,
@@ -207,7 +264,7 @@ class RunTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "已经存在"):
             self.run_reader("incremental", fields=["belief"])
 
-    def test_a_file_of_the_material_is_read_from_a_copy_that_keeps_its_name(
+    def test_a_file_of_the_material_is_read_from_a_copy_that_keeps_its_name_and_empty_fields_keeps_visual_facts(
         self,
     ) -> None:
         image = self.dir / "a.png"
@@ -221,6 +278,81 @@ class RunTest(unittest.TestCase):
         self.assertEqual(copies[0].read_bytes(), b"\x89PNG\x00\xff")
         self.assertIn("[2] （a.png）", sent.calls[0][1][0])
         self.assertIn("视觉", sent.calls[0][1][0])
+
+        (self.dir / "out2").mkdir()
+        sent2 = Sent(lambda c: json_reply({"opinion": "行"}))
+        args = reader_test.argparse.Namespace(
+            config=None,
+            endpoint="claude",
+            model=None,
+            effort=None,
+            mode="whole",
+            fields=[],
+            key=None,
+            no_open_questions=False,
+            units=str(self.dir / "units.json"),
+            persona=str(self.dir / "persona.txt"),
+            out=str(self.dir / "out2"),
+            notes_cap=5,
+            lookback=2,
+        )
+        with (
+            mock.patch.object(reader_test.endpoints, "load", return_value={}),
+            mock.patch.object(
+                reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)
+            ),
+            mock.patch.object(dispatch, "send", sent2),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            reader_test.run(args)
+        self.assertIn(reader_test.VISUAL_FACTS, sent2.calls[0][1][0])
+        self.assertNotIn(reader_test.VISUAL_BINDINGS, sent2.calls[0][1][0])
+
+    def test_load_key_and_referent_bounds_reject_invalid_inputs(self) -> None:
+        key_path = self.dir / "bad_key.json"
+        cases: list[tuple[Any, str]] = [
+            (["not-a-dict"], "JSON 对象"),
+            ({"unknown": []}, "未定义的字段"),
+            ({"questions": "bad"}, "必须是数组"),
+            ({"open_questions": ["直接写字符串"]}, "不能直接写字符串"),
+            (
+                {"open_questions": [{"q": "有问题？", "a": "有"}]},
+                "不应包含标准答案字段 a",
+            ),
+            ({"open_questions": [{"q": "   "}]}, "非空字符串 q"),
+            (
+                {
+                    "open_questions": [
+                        {"q": "读完以后，你对这份材料及其所涉的事项有什么想法？"}
+                    ]
+                },
+                "重复",
+            ),
+            (
+                {
+                    "open_questions": [
+                        {"q": "阅读完成后，你对这篇材料及其所涉的事项有什么看法？"}
+                    ]
+                },
+                "重复",
+            ),
+            ({"open_questions": [{"q": "同一题？"}, {"q": "同一题"}]}, "重复"),
+            ({"referents": [{"unit": 0, "expression": "它", "means": "x"}]}, "正整数"),
+        ]
+        for payload, pattern in cases:
+            key_path.write_text(json.dumps(payload, ensure_ascii=False))
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    reader_test.load_key(key_path)
+
+        (self.dir / "key.json").write_text(
+            json.dumps(
+                {"referents": [{"unit": 4, "expression": "它", "means": "越界"}]},
+                ensure_ascii=False,
+            )
+        )
+        with self.assertRaisesRegex(SystemExit, "第 4 个单元"):
+            self.run_reader("whole")
 
 
 class NotesStepTest(unittest.TestCase):
@@ -330,7 +462,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(
             reader_test.opinion_lines(KEY, runs),
             [
-                "\nQ1: 还有什么想说的？",
+                "\nQ1: 槽编号从 0 开始对排查有什么影响？",
                 "- out/a/whole-argon.json: 想问 flip 要不要关",
                 "- out/b/notes-claude.json: 没有",
             ],
@@ -344,6 +476,106 @@ class ReportTest(unittest.TestCase):
                     reader_test.argparse.Namespace(runs=[str(path)], key=None)
                 )
         self.assertIn("[questions] Q: 槽的编号是什么？ A: 下标", printed.getvalue())
+
+    def test_report_aggregates_heterogeneous_snapshots_general_open_and_error_states(
+        self,
+    ) -> None:
+        runs: list[tuple[str, dict[str, Any]]] = [
+            (
+                "out/g1/whole-a.json",
+                {
+                    "open_questions": ["题A", "题B"],
+                    "general_open": reader_test.GENERAL_OPEN_AFTER,
+                    "steps": [
+                        {
+                            "k": "opinions",
+                            "reply": {
+                                "opinions": [
+                                    {"n": 1, "a": "答A1"},
+                                    {"n": 2, "a": "答B1"},
+                                    {"n": 99, "a": "越界"},
+                                    {"n": True, "a": "布尔"},
+                                ]
+                            },
+                        },
+                        {"k": "general_open", "reply": {"opinion": "总1"}},
+                    ],
+                },
+            ),
+            (
+                "out/g2/whole-b.json",
+                {
+                    "open_questions": ["题B", "题C"],
+                    "general_open": reader_test.GENERAL_OPEN_AFTER,
+                    "steps": [
+                        {
+                            "k": "opinions",
+                            "reply": {
+                                "opinions": [
+                                    {"n": 1, "a": "答B2"},
+                                    {"n": 2, "a": "答C2"},
+                                ]
+                            },
+                        },
+                        {
+                            "k": "general_open",
+                            "reply": {"raw": "refusal", "refusal": "cyber"},
+                        },
+                    ],
+                },
+            ),
+            (
+                "out/g3/whole-c.json",
+                {
+                    "open_questions": [],
+                    "general_open": reader_test.GENERAL_OPEN_ALONE,
+                    "steps": [
+                        {"k": "opinions", "reply": {"raw": "not json"}},
+                        {"k": "general_open", "reply": {"opinion": "单独总"}},
+                    ],
+                },
+            ),
+        ]
+        # Passing KEY must NOT overwrite g3's explicit empty open_questions snapshot.
+        lines = reader_test.opinion_lines(KEY, runs)
+        self.assertEqual(
+            lines,
+            [
+                "\nQ1: 题A",
+                "- out/g1/whole-a.json: 答A1",
+                "\nQ2: 题B",
+                "- out/g1/whole-a.json: 答B1",
+                "- out/g2/whole-b.json: 答B2",
+                "\nQ3: 题C",
+                "- out/g2/whole-b.json: 答C2",
+                "\n（未对应到题干，n=99）",
+                "- out/g1/whole-a.json: 越界",
+                "\n（未对应到题干，n=True）",
+                "- out/g1/whole-a.json: 布尔",
+                "\n（未提供定向开放题题干）",
+                "- out/g3/whole-c.json: [未输出有效 JSON]",
+                f"\n默认开放题：{reader_test.GENERAL_OPEN_AFTER}",
+                "- out/g1/whole-a.json: 总1",
+                "- out/g2/whole-b.json: [被拒答：cyber]",
+                f"\n默认开放题：{reader_test.GENERAL_OPEN_ALONE}",
+                "- out/g3/whole-c.json: 单独总",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as d:
+            paths: list[str] = []
+            for idx, (_, payload) in enumerate(runs):
+                p = Path(d, f"r{idx}.json")
+                p.write_text(json.dumps(payload, ensure_ascii=False))
+                paths.append(str(p))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                reader_test.report(reader_test.argparse.Namespace(runs=paths, key=None))
+        out = printed.getvalue()
+        self.assertIn("## 开放题（不计分，仅供参考）", out)
+        self.assertIn(
+            "默认开放题：读完以后，你对这份材料及其所涉的事项还有什么想法？", out
+        )
+        self.assertIn("总1", out)
 
 
 class UsageTest(unittest.TestCase):

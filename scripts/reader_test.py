@@ -8,8 +8,8 @@
 A run is a conversation whose system instruction is the persona. Whole mode gives the material at once; incremental
 mode gives one unit a turn, so what the reader wrote of each unit stays before it; notes mode reads each unit in a call
 of its own, from the reader's notes, and its conversation starts once the last unit is read, from the notes. After
-reading, the restatement, the questions and the open questions take a turn each; the material, or the notes, go with
-the first turn that asks for anything.
+reading, the restatement, the questions, any directed open questions and a catch-all open question take a turn each;
+the material, or the notes, go with the first turn that asks for anything.
 """
 
 import argparse
@@ -83,6 +83,7 @@ LOOKBACK = record(lookback=array(INTEGER), why=STRING)
 RESTATED = record(restatement=STRING)
 ANSWERED = record(answers=array(record(q=STRING, a=STRING)))
 OPINED = record(opinions=array(record(n=INTEGER, a=STRING)))
+GENERAL_OPINED = record(opinion=STRING)
 # restatement is asked once the material is read, in a turn of its own.
 type Mode = Literal["whole", "incremental", "notes"]
 FIELDS_OF: dict[Mode, tuple[str, ...]] = {
@@ -109,14 +110,18 @@ NOTES_READ = "你刚读完一份材料，现在看不到原文，只有你的笔
 RESTATE = '用你自己的话，按顺序复述这份材料讲的机制或要点。只输出一个 JSON 对象：{"restatement": "你的复述"}'
 QUESTIONS = '回答下面的问题。只输出一个 JSON 对象：{{"answers": [{{"q": "问题", "a": "你的回答"}}]}}\n{questions}'
 OPEN = (
-    "下面的问题没有标准答案，按你自己的知识、立场与目的回答：说出针对的是什么（{cite}），理由是什么。"
+    "回答下面的问题：说出你的回答针对的是哪项具体内容（{cite}），理由是什么。"
     '只输出一个 JSON 对象：{{"opinions": [{{"n": 题号, "a": "你的回答"}}]}}\n{questions}'
 )
+GENERAL_OPEN_ALONE = "读完以后，你对这份材料及其所涉的事项有什么想法？"
+GENERAL_OPEN_AFTER = "读完以后，你对这份材料及其所涉的事项还有什么想法？"
+GENERAL_OPEN = '{stem}说出你的想法针对的是哪项具体内容（{cite}），理由是什么。只输出一个 JSON 对象：{{"opinion": "你的回答"}}'
 TURN_NAMES = {
     "report": "读后报告",
     "restatement": "复述",
     "questions": "理解题",
-    "opinions": "开放题",
+    "opinions": "定向开放题",
+    "general_open": "默认开放题",
 }
 DECLINED_ADVICE = (
     "Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒。可调整以下三项之一后重新运行：\n"
@@ -138,10 +143,111 @@ class Question(TypedDict):
     a: NotRequired[str]
 
 
+class OpenQuestion(TypedDict):
+    q: str
+
+
 class Key(TypedDict, total=False):
     referents: list[Referent]
     questions: list[Question]
-    open_questions: list[Question]
+    open_questions: list[OpenQuestion]
+
+
+KEY_FIELDS = ("referents", "questions", "open_questions")
+
+
+def _norm_q(q: str) -> str:
+    return re.sub(r"[\s，,。\.？\?！!、；;：:‘’“”\"'（）()]+", "", q)
+
+
+BUILTIN_GENERAL_NORMS = {
+    _norm_q(f"{prefix}你对{det}材料及其所涉的事项{more}{noun}")
+    for prefix in ("读完以后", "阅读完成后")
+    for det in ("这份", "这篇")
+    for more in ("有什么", "还有什么")
+    for noun in ("想法", "看法")
+} | {
+    "还有什么想说的",
+    "有什么想法",
+    "还有什么想法",
+    "有什么看法",
+    "还有什么看法",
+}
+
+
+def load_key(path: Path) -> Key:
+    """Loads and validates key.json."""
+    loaded: Any = json.loads(path.read_text())
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"{path} 必须是 JSON 对象。")
+    data = cast(dict[str, Any], loaded)
+    if unknown := [k for k in data if k not in KEY_FIELDS]:
+        raise SystemExit(
+            f"{path} 含有未定义的字段：{'、'.join(unknown)}；允许的字段：{'、'.join(KEY_FIELDS)}。"
+        )
+    for field_name in KEY_FIELDS:
+        if field_name in data and not isinstance(data[field_name], list):
+            raise SystemExit(f"{path} 中的 {field_name} 必须是数组。")
+    for i, item in enumerate(cast(list[Any], data.get("referents", [])), 1):
+        if not isinstance(item, dict):
+            raise SystemExit(f"{path} 中的 referents[第 {i} 项] 必须是 JSON 对象。")
+        ref = cast(dict[str, Any], item)
+        unit, exp, means = ref.get("unit"), ref.get("expression"), ref.get("means")
+        if (
+            type(unit) is not int
+            or unit < 1
+            or not isinstance(exp, str)
+            or not exp.strip()
+            or not isinstance(means, str)
+            or not means.strip()
+        ):
+            raise SystemExit(
+                f"{path} 中的 referents[第 {i} 项] 必须包含正整数 unit 与非空字符串 expression、means。"
+            )
+    for i, item in enumerate(cast(list[Any], data.get("questions", [])), 1):
+        if not isinstance(item, dict):
+            raise SystemExit(f"{path} 中的 questions[第 {i} 项] 必须是 JSON 对象。")
+        q_obj = cast(dict[str, Any], item)
+        q, a_val = q_obj.get("q"), q_obj.get("a")
+        if (
+            not isinstance(q, str)
+            or not q.strip()
+            or ("a" in q_obj and not isinstance(a_val, str))
+        ):
+            raise SystemExit(
+                f"{path} 中的 questions[第 {i} 项] 必须为包含非空字符串 q（及可选字符串 a）的对象。"
+            )
+    seen_open: set[str] = set()
+    for i, item in enumerate(cast(list[Any], data.get("open_questions", [])), 1):
+        if not isinstance(item, dict):
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 必须是仅含 q 字段的 JSON 对象（不能直接写字符串）。"
+            )
+        oq = cast(dict[str, Any], item)
+        if "a" in oq:
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 不应包含标准答案字段 a（有预设判断的问题请改放 questions，或删去 a）。"
+            )
+        if extra := [k for k in oq if k != "q"]:
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 含有未定义字段：{'、'.join(extra)}（仅允许 q）。"
+            )
+        q = oq.get("q")
+        if not isinstance(q, str) or not q.strip():
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 必须包含非空字符串 q。"
+            )
+        norm = _norm_q(q)
+        if norm in BUILTIN_GENERAL_NORMS:
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 与脚本自带的默认开放题重复，请从 open_questions 中删去该项（open_questions 仅填写定向开放题；不需要默认开放题时，另传 --no-open-questions）。"
+            )
+        if norm in seen_open:
+            raise SystemExit(
+                f"{path} 中的 open_questions[第 {i} 项] 与前面题目重复：{q}"
+            )
+        seen_open.add(norm)
+    return cast(Key, data)
 
 
 type Parsed = dict[str, Any]
@@ -151,7 +257,7 @@ type StoredUnit = str | dict[str, str]
 
 
 class Step(TypedDict):
-    # A unit's number, or the turn after reading: report, restatement, questions, opinions.
+    # A unit's number, or the turn after reading: report, restatement, questions, opinions, general_open.
     k: int | str
     reply: Parsed
     usage: list[Usage]
@@ -320,8 +426,11 @@ def material(units: Sequence[Unit]) -> list[Segment]:
 type Asked = tuple[str, str, Body]
 
 
-def after_reading(fields: Collection[str], key: Key, cite: str) -> list[Asked]:
-    """The turns after reading, in order: the restatement, the questions, the open questions, each when asked for."""
+def after_reading(
+    fields: Collection[str], key: Key, cite: str, general_open: bool = True
+) -> list[Asked]:
+    """The turns after reading, in order: the restatement, the questions, any directed open questions,
+    and optionally the catch-all open question."""
     turns: list[Asked] = []
     if "restatement" in fields:
         turns.append(("restatement", RESTATE, RESTATED))
@@ -333,15 +442,25 @@ def after_reading(fields: Collection[str], key: Key, cite: str) -> list[Asked]:
                 ANSWERED,
             )
         )
-    if asked := [q["q"] for q in key.get("open_questions", [])]:
+    directed = [q["q"] for q in key.get("open_questions", [])]
+    if directed:
         turns.append(
             (
                 "opinions",
                 OPEN.format(
                     cite=cite,
-                    questions="\n".join(f"{n}. {q}" for n, q in enumerate(asked, 1)),
+                    questions="\n".join(f"{n}. {q}" for n, q in enumerate(directed, 1)),
                 ),
                 OPINED,
+            )
+        )
+    if general_open:
+        stem = GENERAL_OPEN_AFTER if directed else GENERAL_OPEN_ALONE
+        turns.append(
+            (
+                "general_open",
+                GENERAL_OPEN.format(stem=stem, cite=cite),
+                GENERAL_OPINED,
             )
         )
     return turns
@@ -359,7 +478,10 @@ def ask_turns(run: Run, turns: Sequence[Asked], lead: Sequence[Segment] = ()) ->
 
 
 def whole_turns(
-    units: Sequence[Unit], fields: Collection[str], key: Key
+    units: Sequence[Unit],
+    fields: Collection[str],
+    key: Key,
+    general_open: bool = True,
 ) -> list[Asked]:
     names = [name for name in WHOLE_FIELDS if name in fields]
     asked = REPORT.format(
@@ -370,16 +492,28 @@ def whole_turns(
         if names
         else []
     )
-    return report + after_reading(fields, key, "涉及具体内容时写出单元编号")
+    after = after_reading(
+        fields, key, "涉及具体内容时写出单元编号", general_open=general_open
+    )
+    if not names and after and (vis := visual(units, ())):
+        k, text, schema = after[0]
+        after[0] = (k, text + vis, schema)
+    return report + after
 
 
 def run_incremental(
-    run: Run, units: Sequence[Unit], fields: Collection[str], key: Key
+    run: Run,
+    units: Sequence[Unit],
+    fields: Collection[str],
+    key: Key,
+    general_open: bool = True,
 ) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     asked = UNIT_ASK.format(fields="\n".join(UNIT_FIELDS[name] for name in names))
     schema = record(**{name: UNIT_SCHEMAS[name] for name in names})
-    after = after_reading(fields, key, "涉及具体内容时写出单元编号")
+    after = after_reading(
+        fields, key, "涉及具体内容时写出单元编号", general_open=general_open
+    )
     for k, unit in enumerate(units, 1):
         lead = [(UNITS_FIRST, False)] if k == 1 else []
         run.turn(
@@ -502,6 +636,7 @@ def run_notes(
     key: Key,
     cap: int,
     lookback: int,
+    general_open: bool = True,
 ) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     notes: list[str] = []
@@ -520,7 +655,13 @@ def run_notes(
             False,
         )
     ]
-    ask_turns(run, after_reading(fields, key, "涉及具体内容时写出你记得的说法"), lead)
+    ask_turns(
+        run,
+        after_reading(
+            fields, key, "涉及具体内容时写出你记得的说法", general_open=general_open
+        ),
+        lead,
+    )
 
 
 def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
@@ -535,10 +676,6 @@ def frozen(units: Sequence[Unit], store: Path) -> list[Unit]:
 def run(a: argparse.Namespace) -> None:
     if a.notes_cap < 0 or a.lookback < 0:
         raise SystemExit("--notes-cap 与 --lookback 不能为负数。")
-    entry = endpoints.endpoint(endpoints.load(a.config), a.endpoint, a.model)
-    effort: str | None = (
-        None if a.effort == "default" else a.effort or entry.get("effort")
-    )
     mode: Mode = a.mode
     fields: tuple[str, ...] = FIELDS_OF[mode] if a.fields is None else tuple(a.fields)
     if unknown := [name for name in fields if name not in FIELDS_OF[mode]]:
@@ -549,12 +686,35 @@ def run(a: argparse.Namespace) -> None:
         raise SystemExit(
             f"递增模式至少要选一个逐单元报告的字段：{'、'.join(UNIT_FIELDS)}。"
         )
-    key: Key = json.loads(Path(a.key).read_text()) if a.key else {}
-    stored: list[StoredUnit] = json.loads(Path(a.units).read_text())
-    if mode == "whole" and not whole_turns([], fields, key):
+    key: Key = load_key(Path(a.key)) if a.key else {}
+    general_open = not a.no_open_questions
+    if not general_open and key.get("open_questions"):
         raise SystemExit(
-            "通读模式没有要读者回答的内容：请至少选择一个报告字段，或用 --key 传入含问题的 key.json。"
+            "--no-open-questions 不能与 key.json 中非空的 open_questions 同时使用。"
         )
+    after = after_reading(fields, key, "", general_open=general_open)
+    if mode == "whole" and not whole_turns([], fields, key, general_open=general_open):
+        raise SystemExit(
+            "通读模式没有要读者回答的内容：请至少选择一个报告字段，提供含问题的 key.json，或取消 --no-open-questions。"
+        )
+    if (
+        mode == "notes"
+        and not after
+        and not any(name in UNIT_FIELDS for name in fields)
+    ):
+        raise SystemExit(
+            "笔记模式没有要读者报告的内容：请至少选择一个逐单元或阅读后报告的字段，提供含问题的 key.json，或取消 --no-open-questions。"
+        )
+    stored: list[StoredUnit] = json.loads(Path(a.units).read_text())
+    for i, ref in enumerate(key.get("referents", []), 1):
+        if ref["unit"] > len(stored):
+            raise SystemExit(
+                f"{a.key} 中的 referents[第 {i} 项] 指向第 {ref['unit']} 个单元，但 {a.units} 只有 {len(stored)} 个单元。"
+            )
+    entry = endpoints.endpoint(endpoints.load(a.config), a.endpoint, a.model)
+    effort: str | None = (
+        None if a.effort == "default" else a.effort or entry.get("effort")
+    )
     out = Path(a.out)
     # Named by model: one endpoint runs several models, and the report labels each result by its file.
     path = out / f"{mode}-{re.sub(r'[^\w.-]+', '_', entry['model'])}.json"
@@ -568,22 +728,52 @@ def run(a: argparse.Namespace) -> None:
     conv = Conversation(
         Path(a.persona).read_text().strip(), endpoint=a.endpoint, model=entry["model"]
     )
+    directed_stems = [q["q"] for q in key.get("open_questions", [])]
+    general_stem = (
+        (GENERAL_OPEN_AFTER if directed_stems else GENERAL_OPEN_ALONE)
+        if general_open
+        else None
+    )
     result: dict[str, Any] = {
         "mode": mode,
         "fields": list(fields),
+        "open_questions": directed_stems,
+        "general_open": general_stem,
         "endpoint": a.endpoint,
         "model": entry["model"],
         "steps": [],
     }
     current = Run(entry, effort, path, conv, result)
+    planned = (
+        whole_turns(units, fields, key, general_open=general_open)
+        if mode == "whole"
+        else []
+    )
+    after_names = [k for k, _, _ in after]
+    match mode:
+        case "whole":
+            plan_names = [k for k, _, _ in planned]
+        case "incremental":
+            plan_names = [f"1..{len(units)}", *after_names]
+        case "notes":
+            plan_names = [f"notes(1..{len(units)})", *after_names]
+    print(f"turns: {', '.join(plan_names)}", flush=True)
     try:
         match mode:
             case "whole":
-                ask_turns(current, whole_turns(units, fields, key), material(units))
+                ask_turns(current, planned, material(units))
             case "incremental":
-                run_incremental(current, units, fields, key)
+                run_incremental(current, units, fields, key, general_open=general_open)
             case "notes":
-                run_notes(current, units, fields, key, a.notes_cap, a.lookback)
+                run_notes(
+                    current,
+                    units,
+                    fields,
+                    key,
+                    a.notes_cap,
+                    a.lookback,
+                    general_open=general_open,
+                )
     except Declined as e:
         step = e.step
         where = (
@@ -626,23 +816,91 @@ def usage_line(steps: Iterable[Mapping[str, Any]]) -> str:
     )
 
 
+def _open_index(raw: Any) -> int | None:
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _error_marker(reply: Mapping[str, Any]) -> str | None:
+    if declined := reply.get("refusal"):
+        return f"[被拒答：{declined}]"
+    if "raw" in reply:
+        return "[未输出有效 JSON]"
+    return None
+
+
 def opinion_lines(key: Key, runs: Iterable[tuple[str, Mapping[str, Any]]]) -> list[str]:
     # Open questions have no answer to score against; each reader's answer is listed under its question.
+    legacy = [q["q"] for q in key.get("open_questions", [])]
+    directed: dict[str, list[str]] = {}
+    fallback: dict[str, list[str]] = {}
+    general: dict[str, list[str]] = {}
+    for name, result in runs:
+        qs: list[str] = (
+            [str(x) for x in cast(list[Any], result["open_questions"])]
+            if "open_questions" in result
+            else legacy
+        )
+        for q in qs:
+            directed.setdefault(q, [])
+        g_stem: str | None = (
+            cast(str | None, result.get("general_open"))
+            if "general_open" in result
+            else None
+        )
+        for s in cast(list[Mapping[str, Any]], result["steps"]):
+            r = cast(Mapping[str, Any], s["reply"])
+            k = s["k"]
+            err = _error_marker(r)
+            if k == "opinions":
+                if err:
+                    if qs:
+                        for q in qs:
+                            directed.setdefault(q, []).append(f"- {name}: {err}")
+                    else:
+                        fallback.setdefault("（未提供定向开放题题干）", []).append(
+                            f"- {name}: {err}"
+                        )
+                    continue
+                for o in cast(list[Mapping[str, Any]], r.get("opinions", [])):
+                    raw_n = o.get("n")
+                    idx = _open_index(raw_n)
+                    if idx is not None and 1 <= idx <= len(qs):
+                        directed.setdefault(qs[idx - 1], []).append(
+                            f"- {name}: {o.get('a')}"
+                        )
+                    else:
+                        fallback.setdefault(
+                            f"（未对应到题干，n={raw_n!r}）", []
+                        ).append(f"- {name}: {o.get('a')}")
+            elif k == "general_open":
+                label = g_stem or (GENERAL_OPEN_AFTER if qs else GENERAL_OPEN_ALONE)
+                if err:
+                    general.setdefault(label, []).append(f"- {name}: {err}")
+                elif "opinion" in r:
+                    general.setdefault(label, []).append(
+                        f"- {name}: {r.get('opinion')}"
+                    )
     lines: list[str] = []
-    for n, q in enumerate(key.get("open_questions", []), 1):
-        lines.append(f"\nQ{n}: {q['q']}")
-        for name, result in runs:
-            for s in result["steps"]:
-                lines += [
-                    f"- {name}: {o.get('a')}"
-                    for o in s["reply"].get("opinions", [])
-                    if str(o.get("n")) == str(n)
-                ]
+    for n, (q, items) in enumerate(directed.items(), 1):
+        if items:
+            lines.append(f"\nQ{n}: {q}")
+            lines.extend(items)
+    for label, items in fallback.items():
+        lines.append(f"\n{label}")
+        lines.extend(items)
+    for q, items in general.items():
+        if items:
+            lines.append(f"\n默认开放题：{q}")
+            lines.extend(items)
     return lines
 
 
 def report(a: argparse.Namespace) -> None:
-    key: Key = json.loads(Path(a.key).read_text()) if a.key else {}
+    key: Key = load_key(Path(a.key)) if a.key else {}
     want: dict[int, list[Referent]] = {}
     for r in key.get("referents", []):
         want.setdefault(r["unit"], []).append(r)
@@ -690,9 +948,9 @@ def report(a: argparse.Namespace) -> None:
                 print(f"[{k}] restatement: {r['restatement']}")
             for ans in r.get("answers", []):
                 print(f"[{k}] Q: {ans.get('q')} A: {ans.get('a')}")
-    if key.get("open_questions"):
+    if lines := opinion_lines(key, runs):
         print("\n## 开放题（不计分，仅供参考）")
-        print("\n".join(opinion_lines(key, runs)))
+        print("\n".join(lines))
 
 
 def split(a: argparse.Namespace) -> None:
@@ -722,7 +980,12 @@ def main() -> None:
     s.add_argument("--out", required=True, help="输出 units.json 文件路径")
     r = sub.add_parser("run", help="经指定接口调用模型，由模型扮演读者阅读材料")
     r.add_argument("--units", required=True, help="split 生成的 units.json 路径")
-    r.add_argument("--key", help="预设答案与开放题文件 key.json 的路径")
+    r.add_argument("--key", help="预设答案与定向开放题文件 key.json 的路径")
+    r.add_argument(
+        "--no-open-questions",
+        action="store_true",
+        help="关闭阅读结束后自动追问的默认开放题；不能与 key.json 中非空的 open_questions 同时使用",
+    )
     r.add_argument(
         "--persona",
         required=True,
@@ -738,9 +1001,9 @@ def main() -> None:
         "--fields",
         nargs="*",
         help="读者报告的字段；不写本参数时使用所选模式的全部字段（whole：bindings reread outside_knowledge restatement；"
-        "incremental 与 notes：bindings belief revised expect outside_knowledge restatement；restatement 在阅读结束后单独一轮复述）；"
-        "通读模式传入 --fields 而不跟字段名时，读者仅回答 key.json 中的问题；"
-        "笔记模式在此情形下仍逐单元记录笔记并在阅读后回答 key.json 中的问题；递增模式至少须选一个逐单元报告的字段",
+        "incremental 与 notes：bindings belief revised expect outside_knowledge restatement；restatement 由读者在阅读结束后单独用一轮复述）；"
+        "通读模式传入 --fields 而不跟字段名时，读者仅回答阅读后的问题（含默认开放题及 key.json 中的题目）；"
+        "笔记模式在此情形下仍逐单元记录笔记并在阅读后回答问题；递增模式至少须选一个逐单元报告的字段",
     )
     r.add_argument("--endpoint", required=True, help="配置文件 endpoints 中的接口名称")
     r.add_argument(
@@ -750,7 +1013,7 @@ def main() -> None:
     )
     r.add_argument(
         "--model",
-        help="临时改用该接口上的其他模型；未指定时沿用配置中的 model",
+        help="临时改用 --endpoint 所选接口上的其他模型；未指定时沿用配置中的 model",
     )
     r.add_argument(
         "--config",
@@ -758,7 +1021,7 @@ def main() -> None:
     )
     r.add_argument(
         "--effort",
-        help="临时覆盖该接口配置中的推理强度；设为 default 表示不传思考参数",
+        help="临时覆盖 --endpoint 所选接口在配置中的推理强度；设为 default 表示不传思考参数",
     )
     r.add_argument(
         "--notes-cap",
@@ -774,7 +1037,7 @@ def main() -> None:
     )
     p = sub.add_parser("report", help="汇总测试结果并对照 key.json 输出待判分项")
     p.add_argument("runs", nargs="+", help="一个或多个结果 JSON 文件路径")
-    p.add_argument("--key", help="预设答案与开放题文件 key.json 的路径")
+    p.add_argument("--key", help="预设答案与定向开放题文件 key.json 的路径")
     a = ap.parse_args()
     match a.cmd:
         case "split":
