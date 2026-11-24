@@ -315,7 +315,7 @@ def _read_anthropic(events: Iterable[Event]) -> Reply:
                     for b in raw
                 ):
                     raise RuntimeError(
-                        '接口把联网搜索当作要客户端执行的工具调用返回，没有执行搜索；在配置里给这个接口写 "search": false'
+                        '接口将联网搜索作为待客户端执行的工具调用返回，未在服务端执行；请在该接口配置中设置 "search": false'
                     )
                 thinking = "\n\n".join(
                     b["thinking"]

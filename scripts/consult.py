@@ -121,44 +121,48 @@ def instructions(paths: list[str] | None) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="与配置文件里的一个模型对话：征询意见、请它按写作规则审读文字，或者接着问读者测试里的读者。"
+        description="与配置文件中某个接口上的模型多轮对话，用于征询意见、按写作规则审读文本，或继续向读者测试中的读者提问。"
     )
     commands = ap.add_subparsers(dest="command", required=True)
     ask = commands.add_parser(
-        "ask", help="发送一条消息：对话不存在时创建，存在时接着对话"
+        "ask", help="发送一条消息：对话记录不存在时创建新对话，已存在时续接该对话"
     )
     ask.add_argument(
         "--endpoint",
-        help="配置文件 endpoints 里的接口名；不指定时，新对话用 endpoints 里的第一个接口，接着对话时沿用这个对话的接口",
+        help="配置文件 endpoints 中的接口名称；未指定时，新对话使用 endpoints 中的第一个接口，续接对话沿用原接口",
     )
     ask.add_argument(
         "--model",
-        help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时，新对话用配置里的 model，接着对话时沿用这个对话的模型",
+        help="临时改用该接口上的其他模型；未指定时，新对话使用配置中的 model，续接对话沿用原模型",
     )
     ask.add_argument("--config", help="配置文件路径")
     ask.add_argument(
         "--effort",
-        help="推理强度；不指定时取这个接口配置里的 effort；default 表示不传思考参数",
+        help="推理强度；未指定时读取该接口配置中的 effort；设为 default 表示不传思考参数",
     )
     ask.add_argument(
         "--no-search",
         dest="search",
         action="store_false",
-        help="这一轮不用联网搜索；配置里标为不支持搜索的接口本来就不用",
+        help="本轮关闭联网搜索；配置中 search 为 false 的接口始终不启用联网搜索",
     )
     ask.add_argument(
         "--system",
         action="append",
-        help="系统指令文件，可以给多次，按顺序拼接；新对话不给时用 rules/consult.md，给 none 表示不设。"
-        "接着对话时给出，就作为从这一轮起追加的指令",
+        help="系统指令文件路径，可重复传入并按顺序拼接；新对话未指定时默认使用 rules/consult.md，传入 none 表示不设系统指令；"
+        "续接对话时传入则会作为自本轮起生效的追加指令",
     )
     ask.add_argument(
-        "--out", default=".", help="对话记录与回复所在的目录，默认为当前目录"
+        "--out", default=".", help="保存对话记录与回复文件的目录，默认为当前目录"
     )
-    ask.add_argument("name")
-    ask.add_argument("message")
     ask.add_argument(
-        "attachments", nargs="*", help="随消息发送的文件，按扩展名判断类型"
+        "name", help="对话名称（用于生成 conv_<名称>.json 与 reply_<名称>_<轮次>.md）"
+    )
+    ask.add_argument("message", help="本轮发送的消息正文文件路径")
+    ask.add_argument(
+        "attachments",
+        nargs="*",
+        help="随消息发送的附件路径；可按 UTF-8 解码的文件直接作为文本发送，其余文件按扩展名判断类型",
     )
     a = ap.parse_args()
     out = Path(a.out)
@@ -207,7 +211,7 @@ def main() -> None:
     if reply.refusal:
         sys.exit(
             f"{name}（{entry['model']}）的回答被 Anthropic 的安全分类器拒答，类别为 {reply.refusal}，这一轮没有保存。"
-            "可以加 --effort default 去掉思考参数后重发，或者换用其他公司的模型。"
+            "可添加 --effort default 移除思考参数后重发，或换用其他模型族的模型。"
         )
     conversation.answered(conv, entry, reply)
     out.mkdir(parents=True, exist_ok=True)

@@ -36,7 +36,7 @@ def main() -> None:
     entry = endpoints.endpoint(endpoints.load(args.config), args.endpoint)
     if not (credentials_file := entry.get("credentials_file")):
         raise SystemExit(
-            f"endpoints.{args.endpoint} 没有 credentials_file，不知道把凭据写到哪里。"
+            f"endpoints.{args.endpoint} 未配置 credentials_file，请先在该接口条目中填写 credentials_file。"
         )
     if "installed" not in json.loads(Path(args.client_secret).read_text()):
         raise SystemExit(f"{args.client_secret} 不是桌面应用类型的 OAuth 客户端。")
@@ -47,7 +47,7 @@ def main() -> None:
         flow.oauth2session.proxies = {"http": proxy, "https": proxy}
     credentials = flow.run_local_server(
         port=0,
-        authorization_prompt_message="在浏览器里打开授权页面（没有自动打开时，手动访问这个地址）：\n{url}",
+        authorization_prompt_message="正在浏览器中打开授权页面；若浏览器未打开，请手动访问以下地址：\n{url}",
         success_message="已收到授权结果，可以关闭这个页面。",
         # A refresh token comes only with offline access, and again for a client already authorized only with consent.
         access_type="offline",
@@ -64,7 +64,7 @@ def main() -> None:
     print(f"凭据已写入 {target}。")
     if lifetime := flow.oauth2session.token.get("refresh_token_expires_in"):
         print(
-            f"这个刷新令牌 {round(lifetime / 86400)} 天后失效（应用处于测试状态）；把应用发布为正式状态后重新授权，就没有这个期限。"
+            f"该刷新令牌将于 {round(lifetime / 86400)} 天后失效（应用当前处于测试状态）；将应用发布为正式状态后重新授权，新签发的刷新令牌没有这一期限。"
         )
 
 

@@ -94,7 +94,7 @@ MATERIAL_HEAD = "下面是一份材料，按顺序分成带编号的单元：\n"
 REPORT = "读完以后只输出一个 JSON 对象，字段：\n{fields}"
 # Only for a material with files. A part of a picture can point elsewhere as words do; and models misread lines,
 # arrows and small print, so the visual fact a reader went by shows what to check in the original.
-VISUAL_BINDINGS = "不是文字的单元里起同样指向作用的成分也列进 bindings，expression 写出它是什么、在单元里的什么位置。"
+VISUAL_BINDINGS = "非文本单元中起同样指向作用的成分也列入 bindings，在 expression 中写出该成分是什么、位于单元中的什么位置。"
 VISUAL_FACTS = "回答或判断依赖图中的视觉关系时，写出你看到的视觉事实与它的位置。"
 UNITS_FIRST = "我会把一份材料按顺序分成单元，一次给你一个。每次只根据已经读到的内容作答，不猜后文。\n\n"
 UNIT_ASK = "只输出一个 JSON 对象，字段：\n{fields}"
@@ -119,11 +119,11 @@ TURN_NAMES = {
     "opinions": "开放题",
 }
 DECLINED_ADVICE = (
-    "Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒。可以改动以下三处之一再重跑：\n"
-    "1. 类别为 reasoning_extraction 时，在人设文件里如实说出待测文字的作者（如“一个 AI 助手”）。"
-    "人设没有说作者，或把作者说成“你此前的回答”这类指向读者本人的说法时，请求比如实说出作者时更容易被归入这一类。\n"
-    "2. 在命令行加 --effort default，请求里不再带思考参数（thinking 与 effort），担任读者的模型不变。\n"
-    "3. 换用其他公司的模型担任这个读者，读者所属的模型族会随之改变。"
+    "Anthropic 的文档指出，把被拒的请求原样重发给同一个模型，通常仍会被拒。可调整以下三项之一后重新运行：\n"
+    "1. 类别为 reasoning_extraction 时，在人设文件中如实交代待测文字的作者（如“一个 AI 助手”）。"
+    "人设未交代作者，或用“你此前的回答”等指向读者本人的说法称呼待测文字时，请求比如实交代作者时更易被归入这一类。\n"
+    "2. 在命令行添加 --effort default，脚本将不在请求中传入思考参数（thinking 与 effort），担任读者的模型不变。\n"
+    "3. 换用其他模型族的模型担任该读者。"
 )
 
 
@@ -553,13 +553,13 @@ def run(a: argparse.Namespace) -> None:
     stored: list[StoredUnit] = json.loads(Path(a.units).read_text())
     if mode == "whole" and not whole_turns([], fields, key):
         raise SystemExit(
-            "通读模式没有要读者回答的：选一个字段，或者在 key.json 里写问题。"
+            "通读模式没有要读者回答的内容：请至少选择一个报告字段，或用 --key 传入含问题的 key.json。"
         )
     out = Path(a.out)
     # Named by model: one endpoint runs several models, and the report labels each result by its file.
     path = out / f"{mode}-{re.sub(r'[^\w.-]+', '_', entry['model'])}.json"
     if path.exists():
-        raise SystemExit(f"{path} 已经存在；重跑时换一个 --out 目录。")
+        raise SystemExit(f"{path} 已经存在；重新运行请更换 --out 目录。")
     out.mkdir(parents=True, exist_ok=True)
     units = frozen(
         [unit if isinstance(unit, str) else Media.of(unit["file"]) for unit in stored],
@@ -713,52 +713,68 @@ def split(a: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser(
-        "split", help="split a text file into units.json and print them numbered"
+    ap = argparse.ArgumentParser(
+        description="切分待测材料，调用模型扮演指定读者阅读材料，并汇总读者的回答供判分。"
     )
-    s.add_argument("text")
-    s.add_argument("--out", required=True)
-    r = sub.add_parser("run", help="have one model read units.json as the persona")
-    r.add_argument("--units", required=True)
-    r.add_argument("--key")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("split", help="将待测材料切分为带编号的单元并保存为 units.json")
+    s.add_argument("text", help="待切分的材料文件路径")
+    s.add_argument("--out", required=True, help="输出 units.json 文件路径")
+    r = sub.add_parser("run", help="经指定接口调用模型，由模型扮演读者阅读材料")
+    r.add_argument("--units", required=True, help="split 生成的 units.json 路径")
+    r.add_argument("--key", help="预设答案与开放题文件 key.json 的路径")
     r.add_argument(
         "--persona",
         required=True,
-        help="人设文件，作为读者对话的系统指令，以“你是……”开头",
+        help="人设文件的路径；文件内容作为读者对话的系统指令，建议以“你是……”开头",
     )
-    r.add_argument("--mode", choices=list(FIELDS_OF), required=True)
+    r.add_argument(
+        "--mode",
+        choices=list(FIELDS_OF),
+        required=True,
+        help="阅读模式：whole（通读）、incremental（递增）或 notes（笔记）",
+    )
     r.add_argument(
         "--fields",
         nargs="*",
-        help="读者报告的字段，默认是这个模式的全部字段；不跟字段名时，读者只回答 key.json 里的问题。"
-        "whole：bindings reread outside_knowledge restatement；incremental 与 notes：bindings belief revised expect outside_knowledge restatement；"
-        "restatement 在读完以后单独一轮复述",
+        help="读者报告的字段；不写本参数时使用所选模式的全部字段（whole：bindings reread outside_knowledge restatement；"
+        "incremental 与 notes：bindings belief revised expect outside_knowledge restatement；restatement 在阅读结束后单独一轮复述）；"
+        "通读模式传入 --fields 而不跟字段名时，读者仅回答 key.json 中的问题；"
+        "笔记模式在此情形下仍逐单元记录笔记并在阅读后回答 key.json 中的问题；递增模式至少须选一个逐单元报告的字段",
     )
-    r.add_argument("--endpoint", required=True, help="配置文件 endpoints 里的接口名")
+    r.add_argument("--endpoint", required=True, help="配置文件 endpoints 中的接口名称")
     r.add_argument(
         "--out",
         required=True,
-        help="保存结果与读者对话的目录；里面已有这个模式与模型的结果时报错退出",
+        help="保存测试结果与读者对话记录的目录；目录中已存在同模式与同模型的结果文件时报错退出",
     )
     r.add_argument(
         "--model",
-        help="换用这个接口上的另一个模型（如 gemini-4-carbon）；不指定时用配置里的 model",
+        help="临时改用该接口上的其他模型；未指定时沿用配置中的 model",
     )
     r.add_argument(
         "--config",
-        help="配置文件路径；默认依次找当前目录与技能目录下的 reader-testing.json",
+        help="配置文件路径；未指定时依次查找当前目录与技能目录下的 reader-testing.json",
     )
     r.add_argument(
         "--effort",
-        help="覆盖配置里这个接口的推理强度；default 表示不传思考参数，由模型取默认值",
+        help="临时覆盖该接口配置中的推理强度；设为 default 表示不传思考参数",
     )
-    r.add_argument("--notes-cap", type=int, default=5)
-    r.add_argument("--lookback", type=int, default=2)
-    p = sub.add_parser("report", help="print what to score, against the key")
-    p.add_argument("runs", nargs="+")
-    p.add_argument("--key")
+    r.add_argument(
+        "--notes-cap",
+        type=int,
+        default=5,
+        help="notes 模式下保留的笔记条数上限（默认 5）",
+    )
+    r.add_argument(
+        "--lookback",
+        type=int,
+        default=2,
+        help="notes 模式下阅读每个单元时允许申请查阅的已读单元数上限（默认 2）",
+    )
+    p = sub.add_parser("report", help="汇总测试结果并对照 key.json 输出待判分项")
+    p.add_argument("runs", nargs="+", help="一个或多个结果 JSON 文件路径")
+    p.add_argument("--key", help="预设答案与开放题文件 key.json 的路径")
     a = ap.parse_args()
     match a.cmd:
         case "split":

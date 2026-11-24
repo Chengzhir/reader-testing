@@ -62,7 +62,7 @@ def find_config(explicit: str | None = None) -> Path:
             return path
     tried = ", ".join(str(p) for p in candidates)
     raise ConfigError(
-        f"找不到配置文件（查找过：{tried}）。复制 reader-testing.example.json 为 reader-testing.json 并填写。"
+        f"未找到配置文件（已查找：{tried}）。请复制 reader-testing.example.json 为 reader-testing.json 并填写配置。"
     )
 
 
@@ -115,7 +115,7 @@ def endpoint(
     """The endpoint's entry; model, when given, replaces the entry's default model on the same endpoint."""
     if name not in found:
         raise ConfigError(
-            f"配置里没有名为 {name} 的接口，可用的有：{', '.join(found)}。"
+            f"配置中不存在名为 {name} 的接口，可用的有：{', '.join(found)}。"
         )
     entry = dict(found[name]) | ({"model": model} if model else {})
     if not entry.get("api_key") and entry.get("api_key_file"):
