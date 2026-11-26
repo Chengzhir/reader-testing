@@ -43,7 +43,7 @@ description: 本技能提供读者测试、文风审读与征询意见三项功�
 
 读者报告的字段由 `--fields` 指定，默认为所选模式的全部字段：
 
-- 通读模式下，读者在第一轮报告指称（`bindings`）、需要回溯前文的位置（`reread`）与外部知识（`outside_knowledge`）。
+- 通读模式下，读者在第一轮报告指称（`bindings`）、需要回溯前文的位置（`backrefs`）与外部知识（`outside_knowledge`）。
 - 递增模式与笔记模式下，读者每读一个单元报告指称（`bindings`）、此刻的理解（`belief`）、被推翻的理解（`revised`）、对下文的预期（`expect`）与外部知识（`outside_knowledge`）。
 - 三种模式均可选复述（`restatement`），由读者在读完材料后单独用一轮复述全文；笔记模式的读者仅凭笔记复述。
 

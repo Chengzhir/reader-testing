@@ -577,6 +577,44 @@ class ReportTest(unittest.TestCase):
         )
         self.assertIn("总1", out)
 
+    def test_whole_mode_uses_backrefs_and_report_reads_both_backrefs_and_legacy_reread(
+        self,
+    ) -> None:
+        self.assertIn("backrefs", reader_test.WHOLE_FIELDS)
+        self.assertIn("backrefs", reader_test.WHOLE_SCHEMAS)
+        self.assertNotIn("reread", reader_test.WHOLE_FIELDS)
+        self.assertNotIn("reread", reader_test.WHOLE_SCHEMAS)
+        runs = [
+            {
+                "steps": [
+                    {
+                        "k": "whole",
+                        "reply": {"backrefs": [{"unit": 3, "why": "核对前文编号"}]},
+                    }
+                ]
+            },
+            {
+                "steps": [
+                    {
+                        "k": "whole",
+                        "reply": {"reread": [{"unit": 2, "why": "旧结果回溯"}]},
+                    }
+                ]
+            },
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            paths: list[str] = []
+            for idx, payload in enumerate(runs):
+                p = Path(d, f"r{idx}.json")
+                p.write_text(json.dumps(payload, ensure_ascii=False))
+                paths.append(str(p))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                reader_test.report(reader_test.argparse.Namespace(runs=paths, key=None))
+        out = printed.getvalue()
+        self.assertIn("[3] backrefs: 核对前文编号", out)
+        self.assertIn("[2] backrefs: 旧结果回溯", out)
+
 
 class UsageTest(unittest.TestCase):
     def test_usage_is_summed_across_steps_and_nested_fields(self) -> None:

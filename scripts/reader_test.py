@@ -42,7 +42,7 @@ UNIT_FIELDS = {
 # What a whole-mode reader reports once it has read the material.
 WHOLE_FIELDS = {
     "bindings": "bindings：材料里所有指向别处的指称语，每项写 unit、expression、means；无法确定所指时，means 写出几种候选，并加 unsure: true。",
-    "reread": "reread：你读的时候需要回溯前文的位置，每项写 unit 与 why。",
+    "backrefs": "backrefs：你读的时候需要回溯前文的位置，每项写 unit 与 why。",
     "outside_knowledge": f"outside_knowledge：{OUTSIDE}，每项写 unit 与 fact。",
 }
 # The JSON schema of each field, in the subset every endpoint enforces: an object lists all its properties as required
@@ -76,7 +76,7 @@ WHOLE_SCHEMAS: dict[str, Body] = {
     "bindings": array(
         record(unit=INTEGER, expression=STRING, means=STRING, unsure=BOOLEAN)
     ),
-    "reread": array(record(unit=INTEGER, why=STRING)),
+    "backrefs": array(record(unit=INTEGER, why=STRING)),
     "outside_knowledge": array(record(unit=INTEGER, fact=STRING)),
 }
 LOOKBACK = record(lookback=array(INTEGER), why=STRING)
@@ -942,8 +942,8 @@ def report(a: argparse.Namespace) -> None:
                 print(
                     f"[{k}] lookback {s['lookback']}: {' | '.join(map(str, s.get('why', [])))}"
                 )
-            for x in r.get("reread", []):
-                print(f"[{x.get('unit')}] reread: {x.get('why')}")
+            for x in (r["backrefs"] if "backrefs" in r else r.get("reread", [])):
+                print(f"[{x.get('unit')}] backrefs: {x.get('why')}")
             if "restatement" in r:
                 print(f"[{k}] restatement: {r['restatement']}")
             for ans in r.get("answers", []):
@@ -1000,7 +1000,7 @@ def main() -> None:
     r.add_argument(
         "--fields",
         nargs="*",
-        help="读者报告的字段；不写本参数时使用所选模式的全部字段（whole：bindings reread outside_knowledge restatement；"
+        help="读者报告的字段；不写本参数时使用所选模式的全部字段（whole：bindings backrefs outside_knowledge restatement；"
         "incremental 与 notes：bindings belief revised expect outside_knowledge restatement；restatement 由读者在阅读结束后单独用一轮复述）；"
         "通读模式传入 --fields 而不跟字段名时，读者仅回答阅读后的问题（含默认开放题及 key.json 中的题目）；"
         "笔记模式在此情形下仍逐单元记录笔记并在阅读后回答问题；递增模式至少须选一个逐单元报告的字段",
