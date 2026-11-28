@@ -55,7 +55,7 @@ class MessageTest(unittest.TestCase):
             [("问\n\n（附件：poster.png）\n", False), (image, False)],
         )
 
-    def test_system_files_are_joined_in_order_and_none_sets_no_instruction(
+    def test_persona_files_are_joined_in_order_and_none_is_optional(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -63,13 +63,16 @@ class MessageTest(unittest.TestCase):
             persona.write_text("你是编辑。\n")
             rules.write_text("规则\n")
             self.assertEqual(
-                consult.instructions([str(persona), str(rules)]), "你是编辑。\n\n规则"
+                conversation.load_persona([str(persona), str(rules)], allow_none=True),
+                "你是编辑。\n\n规则",
             )
-        self.assertEqual(consult.instructions(["none"]), "")
-        self.assertEqual(
-            consult.instructions(None),
-            (consult.RULES / "consult.md").read_text().strip(),
-        )
+            with self.assertRaisesRegex(SystemExit, "none"):
+                conversation.load_persona(["none", str(persona)], allow_none=True)
+        self.assertEqual(conversation.load_persona(["none"], allow_none=True), "")
+        with self.assertRaisesRegex(SystemExit, "none"):
+            conversation.load_persona(["none"])
+        with self.assertRaisesRegex(SystemExit, "--persona"):
+            conversation.load_persona([], allow_none=True)
 
     def test_sources_are_numbered_once_per_page_and_marked_after_each_passage(
         self,
@@ -127,7 +130,7 @@ class AskTest(unittest.TestCase):
         Path("b.md").write_text("规则")
         self.sent: list[tuple[str, str, str | None, bool, list[Turn]]] = []
 
-    def ask(self, *argv: str, reply: Reply | None = None) -> None:
+    def ask(self, *argv: str, reply: Reply | None = None) -> str:
         def send(
             entry: Entry,
             conv: Conversation,
@@ -140,17 +143,35 @@ class AskTest(unittest.TestCase):
             )
             return reply or Reply("答", ({},), interaction_id="i")
 
+        out = io.StringIO()
         with (
             mock.patch.object(dispatch, "send", send),
-            mock.patch.object(sys, "argv", ["consult.py", "ask", *argv]),
-            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(sys, "argv", ["consult.py", *argv]),
+            contextlib.redirect_stdout(out),
         ):
             consult.main()
+        return out.getvalue()
 
-    def test_a_new_conversation_goes_to_the_config_s_first_endpoint_at_its_effort_and_takes_its_instructions_in_order(
+    def test_a_new_conversation_requires_persona_and_takes_its_persona_in_order(
         self,
     ) -> None:
-        self.ask("--system", "a.md", "--system", "b.md", "--out", "o", "c", "m.md")
+        with self.assertRaisesRegex(SystemExit, "--persona"):
+            self.ask("--out", "o", "c", "m.md")
+        stdout = self.ask(
+            "--persona",
+            "a.md",
+            "--persona",
+            "b.md",
+            "--out",
+            "o",
+            "c",
+            "m.md",
+            reply=Reply(
+                "答",
+                ({"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4}},),
+                interaction_id="i",
+            ),
+        )
         conv = Conversation.load(Path("o/conv_c.json"))
         self.assertEqual(
             (conv.system, conv.endpoint, conv.model),
@@ -160,8 +181,12 @@ class AskTest(unittest.TestCase):
             self.sent[0][:4], ("gemini-interactions", "carbon", "medium", True)
         )
         self.assertEqual(Path("o/reply_c_1.md").read_text(), "答")
+        self.assertIn(
+            "usage: calls=1 input_tokens=10 input_tokens_details.cached_tokens=4",
+            stdout,
+        )
 
-    def test_a_later_turn_goes_on_with_the_conversation_s_endpoint_and_an_added_instruction_applies_from_it(
+    def test_a_later_turn_goes_on_with_the_conversation_s_endpoint_and_rejects_persona(
         self,
     ) -> None:
         Conversation(
@@ -173,19 +198,22 @@ class AskTest(unittest.TestCase):
             "claude",
             "m",
         ).save(Path("conv_r.json"))
-        self.ask("--system", "b.md", "--effort", "high", "--no-search", "r", "m.md")
+        with self.assertRaisesRegex(SystemExit, "--persona"):
+            self.ask("--persona", "b.md", "r", "m.md")
+        self.ask("--effort", "high", "--no-search", "r", "m.md")
         protocol, model, effort, search, turns = self.sent[0]
         self.assertEqual(
             (protocol, model, effort, search), ("anthropic", "m", "high", False)
         )
-        self.assertEqual((turns[-1]["text"], turns[-1].get("system")), ("问题", "规则"))
+        self.assertEqual(turns[-1]["text"], "问题")
         self.assertEqual(Conversation.load(Path("conv_r.json")).system, "你是读者。")
 
     def test_a_model_chosen_for_a_turn_is_recorded_and_a_refused_turn_is_not_saved(
         self,
     ) -> None:
-        self.ask("--model", "argon", "c", "m.md")
-        self.assertEqual(Conversation.load(Path("conv_c.json")).model, "argon")
+        self.ask("--persona", "none", "--model", "argon", "c", "m.md")
+        conv = Conversation.load(Path("conv_c.json"))
+        self.assertEqual((conv.system, conv.model), ("", "argon"))
         with self.assertRaisesRegex(SystemExit, "安全分类器"):
             self.ask(
                 "c", "m.md", reply=Reply("", ({},), refusal="reasoning_extraction")
@@ -197,7 +225,7 @@ class AskTest(unittest.TestCase):
     ) -> None:
         Path("t.md").write_text("待审正文")
         self.ask(
-            "--system",
+            "--persona",
             "b.md",
             "c",
             "m.md",

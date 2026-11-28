@@ -6,7 +6,7 @@
 - 文风审读调用另一个模型依据 `rules/style.md`（可按需附加 `rules/style-deviations.md` 与 `rules/style-referents.md`）中的写作规则，逐处标出语体与句子组织方面的问题并给出修改建议。
 - 征询意见将待判定的问题交由另一个模型评判，并在同一对话中就分歧展开多轮讨论；联网搜索默认开启，回复引用了网页时，脚本在回复末尾列出来源。
 
-完整使用说明见 `SKILL.md`。`rules/style.md` 是文风审读默认使用的中文基础写作规则，`rules/style-deviations.md` 与 `rules/style-referents.md` 是按作者特点选用的补充规则，`rules/consult.md` 是征询意见未另设人设时默认的 AI 助手人设；使用者可以按自己的写作语言与偏好修改这些文件，或通过 `scripts/consult.py` 的 `--system` 选项换用其他文件。
+完整使用说明见 `SKILL.md`。`rules/style.md` 是文风审读使用的中文基础写作规则，`rules/style-deviations.md` 与 `rules/style-referents.md` 是按作者特点选用的补充规则，`rules/consult.md` 是常规征询时使用的 AI 助手人设；使用者可以按自己的写作语言与偏好修改这些文件，或通过 `scripts/consult.py` 的 `--persona` 选项指定其他文件。
 
 ## 安装与使用方式
 

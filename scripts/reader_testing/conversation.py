@@ -66,11 +66,8 @@ class Origin(TypedDict):
 class Turn(TypedDict):
     role: Literal["user", "assistant"]
     text: str
-    files: NotRequired[list[str]]
     # User turns: the pieces of the turn, each a text or a file, and whether a cache breakpoint closes it (Claude).
     segments: NotRequired[list[dict[str, Any]]]
-    # User turns: an instruction added from this turn on, after the conversation's own system instruction.
-    system: NotRequired[str]
     # Assistant turns.
     origin: NotRequired[Origin]
     thinking: NotRequired[str]
@@ -120,9 +117,8 @@ class Conversation:
         path.write_text(json.dumps(self.to_json(), ensure_ascii=False, indent=1))
 
 
-def user_turn(segments: Sequence[Segment], system: str = "") -> Turn:
-    """A user turn from text and files; the text of the turn is what a model shown it as text reads. system is an
-    instruction that applies from this turn on."""
+def user_turn(segments: Sequence[Segment]) -> Turn:
+    """A user turn from text and files; the text of the turn is what a model shown it as text reads."""
     pieces: list[dict[str, Any]] = [
         {"text": p} if isinstance(p, str) else {"file": p.path} for p, _ in segments
     ]
@@ -130,10 +126,20 @@ def user_turn(segments: Sequence[Segment], system: str = "") -> Turn:
         if cached:
             piece["cache"] = True
     text = "".join(p for p, _ in segments if isinstance(p, str))
-    turn: Turn = {"role": "user", "text": text, "segments": pieces}
-    if system:
-        turn["system"] = system
-    return turn
+    return {"role": "user", "text": text, "segments": pieces}
+
+
+def load_persona(paths: Sequence[str], *, allow_none: bool = False) -> str:
+    """Reads and joins persona files in order; supports a sole 'none' entry when allow_none is True."""
+    if not paths:
+        raise SystemExit("必须通过 --persona 指定人设文件。")
+    if "none" in paths:
+        if not allow_none:
+            raise SystemExit("此处不支持 --persona none，请提供人设文件路径。")
+        if len(paths) > 1:
+            raise SystemExit("--persona none 不能与其他人设文件同时传入。")
+        return ""
+    return "\n\n".join(Path(p).read_text().strip() for p in paths)
 
 
 def turn_segments(turn: Turn) -> list[Segment]:
@@ -142,10 +148,7 @@ def turn_segments(turn: Turn) -> list[Segment]:
             ((s["text"] if "text" in s else Media.of(s["file"])), bool(s.get("cache")))
             for s in turn["segments"]
         ]
-    return [
-        (turn["text"], False),
-        *((Media.of(f), False) for f in turn.get("files", [])),
-    ]
+    return [(turn["text"], False)]
 
 
 def merged(segments: Iterable[Segment]) -> list[Segment]:
@@ -185,18 +188,6 @@ def same_endpoint(turn: Turn, entry: Entry) -> bool:
         and made["protocol"] == entry["protocol"]
         and made["base_url"] == locator(entry)
         and not turn.get("as_text")
-    )
-
-
-def instructions(conv: Conversation) -> str:
-    """The system instruction and every instruction a user turn has added, for an endpoint that takes one instruction."""
-    return "\n\n".join(
-        s
-        for s in [
-            conv.system,
-            *(t.get("system", "") for t in conv.turns if t["role"] == "user"),
-        ]
-        if s
     )
 
 

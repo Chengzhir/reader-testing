@@ -166,11 +166,7 @@ def _downgraded(conv: Conversation, entry: Entry, error: Gone | Unverified) -> b
                 i
                 for i, t in enumerate(conv.turns)
                 if t["role"] == "assistant"
-                and (
-                    not isinstance(where, int)
-                    or any(u.get("system") for u in conv.turns)
-                    or i >= where
-                )
+                and (not isinstance(where, int) or i >= where)
             ]
             if signed := [
                 i for i in in_scope if wire.replays_signed(conv.turns[i], entry)

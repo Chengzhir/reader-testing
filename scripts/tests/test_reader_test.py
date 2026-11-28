@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -10,7 +11,7 @@ from typing import Any, cast
 from unittest import mock
 
 import reader_test
-from reader_testing import dispatch, schema
+from reader_testing import dispatch, materials, reader, report, schema
 from reader_testing.conversation import Conversation, Media
 from reader_testing.endpoints import Entry
 from reader_testing.replies import Reply
@@ -59,24 +60,24 @@ class AskTest(unittest.TestCase):
         conv = Conversation("你是读者。")
         sent = Sent(lambda c: json_reply({"belief": "好"}))
         with mock.patch.object(dispatch, "send", sent):
-            parsed, usage = reader_test.ask(
-                CLAUDE, conv, [("读", False)], None, reader_test.RESTATED
+            parsed, usage = reader.ask(
+                CLAUDE, conv, [("读", False)], None, reader.RESTATED
             )
         self.assertEqual(
             (parsed, len(usage), sent.schemas),
-            ({"belief": "好"}, 1, [reader_test.RESTATED]),
+            ({"belief": "好"}, 1, [reader.RESTATED]),
         )
         self.assertEqual([t["role"] for t in conv.turns], ["user", "assistant"])
         with mock.patch.object(
             dispatch, "send", Sent(lambda c: Reply("", ({},), refusal="cyber"))
         ):
-            parsed, _ = reader_test.ask(
-                CLAUDE, conv, [("再读", False)], None, reader_test.RESTATED
+            parsed, _ = reader.ask(
+                CLAUDE, conv, [("再读", False)], None, reader.RESTATED
             )
         self.assertEqual((parsed["refusal"], len(conv.turns)), ("cyber", 2))
 
 
-KEY: reader_test.Key = {
+KEY: materials.Key = {
     "questions": [{"q": "槽的编号是什么？", "a": "数组下标"}],
     "open_questions": [{"q": "槽编号从 0 开始对排查有什么影响？"}],
 }
@@ -101,7 +102,7 @@ class RunTest(unittest.TestCase):
         stdout: io.StringIO | None = None,
     ) -> tuple[dict[str, Any], Sent]:
         sent = Sent(answer)
-        args = reader_test.argparse.Namespace(
+        args = argparse.Namespace(
             config=None,
             endpoint="claude",
             model=None,
@@ -111,7 +112,7 @@ class RunTest(unittest.TestCase):
             key=str(self.dir / "key.json") if key else None,
             no_open_questions=no_open_questions,
             units=str(self.dir / "units.json"),
-            persona=str(self.dir / "persona.txt"),
+            persona=[str(self.dir / "persona.txt")],
             out=str(self.dir / "out"),
             notes_cap=5,
             lookback=2,
@@ -146,7 +147,7 @@ class RunTest(unittest.TestCase):
         self.assertTrue(all("第一句" not in text for text in firsts[1:]))
         self.assertNotIn("没有标准答案", firsts[3])
         self.assertNotIn("按你自己的知识、立场与目的", firsts[3])
-        self.assertIn(reader_test.GENERAL_OPEN_AFTER, firsts[4])
+        self.assertIn(reader.GENERAL_OPEN_AFTER, firsts[4])
         self.assertEqual(
             [advance for *_, advance in sent.calls], [True, True, True, True, False]
         )
@@ -154,19 +155,19 @@ class RunTest(unittest.TestCase):
         self.assertEqual(
             sent.schemas[1:],
             [
-                reader_test.RESTATED,
-                reader_test.ANSWERED,
-                reader_test.OPINED,
-                reader_test.GENERAL_OPINED,
+                reader.RESTATED,
+                reader.ANSWERED,
+                reader.OPINED,
+                reader.GENERAL_OPINED,
             ],
         )
         self.assertEqual(
-            list((sent.schemas[0] or {})["properties"]), list(reader_test.WHOLE_FIELDS)
+            list((sent.schemas[0] or {})["properties"]), list(reader.WHOLE_FIELDS)
         )
         self.assertEqual(
             result["open_questions"], ["槽编号从 0 开始对排查有什么影响？"]
         )
-        self.assertEqual(result["general_open"], reader_test.GENERAL_OPEN_AFTER)
+        self.assertEqual(result["general_open"], reader.GENERAL_OPEN_AFTER)
         saved = Conversation.load(self.dir / "out" / "conv_whole-m.json")
         self.assertEqual(
             (len(saved.turns), saved.endpoint, saved.model), (10, "claude", "m")
@@ -188,8 +189,8 @@ class RunTest(unittest.TestCase):
         result, sent = self.run_reader("whole", fields=[], key=False)
         self.assertEqual([s["k"] for s in result["steps"]], ["general_open"])
         self.assertEqual(result["open_questions"], [])
-        self.assertEqual(result["general_open"], reader_test.GENERAL_OPEN_ALONE)
-        self.assertIn(reader_test.GENERAL_OPEN_ALONE, sent.calls[0][1][0])
+        self.assertEqual(result["general_open"], reader.GENERAL_OPEN_ALONE)
+        self.assertIn(reader.GENERAL_OPEN_ALONE, sent.calls[0][1][0])
         self.assertNotIn("还有什么想法", sent.calls[0][1][0])
         with self.assertRaisesRegex(SystemExit, "没有要读者回答的"):
             self.run_reader("whole", fields=[], key=False, no_open_questions=True)
@@ -281,7 +282,7 @@ class RunTest(unittest.TestCase):
 
         (self.dir / "out2").mkdir()
         sent2 = Sent(lambda c: json_reply({"opinion": "行"}))
-        args = reader_test.argparse.Namespace(
+        args = argparse.Namespace(
             config=None,
             endpoint="claude",
             model=None,
@@ -291,7 +292,7 @@ class RunTest(unittest.TestCase):
             key=None,
             no_open_questions=False,
             units=str(self.dir / "units.json"),
-            persona=str(self.dir / "persona.txt"),
+            persona=[str(self.dir / "persona.txt")],
             out=str(self.dir / "out2"),
             notes_cap=5,
             lookback=2,
@@ -305,19 +306,57 @@ class RunTest(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             reader_test.run(args)
-        self.assertIn(reader_test.VISUAL_FACTS, sent2.calls[0][1][0])
-        self.assertNotIn(reader_test.VISUAL_BINDINGS, sent2.calls[0][1][0])
+        self.assertIn(reader.VISUAL_FACTS, sent2.calls[0][1][0])
+        self.assertNotIn(reader.VISUAL_BINDINGS, sent2.calls[0][1][0])
+
+    def test_multiple_persona_files_are_joined_in_order(self) -> None:
+        extra = self.dir / "extra.txt"
+        extra.write_text("你熟悉这项规范。\n")
+        sent = Sent(lambda c: json_reply({"opinion": "好"}))
+        with (
+            mock.patch.object(reader_test.endpoints, "load", return_value={}),
+            mock.patch.object(
+                reader_test.endpoints, "endpoint", return_value=dict(CLAUDE)
+            ),
+            mock.patch.object(dispatch, "send", sent),
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "reader_test.py",
+                    "run",
+                    "--units",
+                    str(self.dir / "units.json"),
+                    "--persona",
+                    str(self.dir / "persona.txt"),
+                    str(extra),
+                    "--mode",
+                    "whole",
+                    "--fields",
+                    "--endpoint",
+                    "claude",
+                    "--out",
+                    str(self.dir / "out_multi"),
+                ],
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            reader_test.main()
+        self.assertEqual(sent.calls[0][0], "你是读者。\n\n你熟悉这项规范。")
 
     def test_load_key_and_referent_bounds_reject_invalid_inputs(self) -> None:
         key_path = self.dir / "bad_key.json"
         cases: list[tuple[Any, str]] = [
-            (["not-a-dict"], "JSON 对象"),
-            ({"unknown": []}, "未定义的字段"),
-            ({"questions": "bad"}, "必须是数组"),
-            ({"open_questions": ["直接写字符串"]}, "不能直接写字符串"),
+            (["not-a-dict"], r"\$ 应为 object"),
+            ({"unknown": []}, r"多出字段 unknown"),
+            ({"questions": "bad"}, r"\$\.questions 应为 array"),
+            (
+                {"open_questions": ["直接写字符串"]},
+                r"\$\.open_questions\[0\] 应为 object",
+            ),
             (
                 {"open_questions": [{"q": "有问题？", "a": "有"}]},
-                "不应包含标准答案字段 a",
+                r"\$\.open_questions\[0\] 多出字段 a",
             ),
             ({"open_questions": [{"q": "   "}]}, "非空字符串 q"),
             (
@@ -343,7 +382,7 @@ class RunTest(unittest.TestCase):
             key_path.write_text(json.dumps(payload, ensure_ascii=False))
             with self.subTest(pattern=pattern):
                 with self.assertRaisesRegex(SystemExit, pattern):
-                    reader_test.load_key(key_path)
+                    materials.load_key(key_path)
 
         (self.dir / "key.json").write_text(
             json.dumps(
@@ -358,14 +397,14 @@ class RunTest(unittest.TestCase):
 class NotesStepTest(unittest.TestCase):
     def run_step(
         self, k: int, *replies: dict[str, Any]
-    ) -> tuple[reader_test.Step, list[str], list[dict[str, Any] | None]]:
+    ) -> tuple[reader.Step, list[str], list[dict[str, Any] | None]]:
         queue = iter(replies)
         sent = Sent(lambda c: json_reply(next(queue)))
-        current = reader_test.Run(
+        current = reader.Run(
             CLAUDE, None, Path("unused.json"), Conversation("你是读者。")
         )
         with mock.patch.object(dispatch, "send", sent):
-            step = reader_test.notes_step(current, UNITS, k, ["笔记"], 5, 2, ["belief"])
+            step = reader.notes_step(current, UNITS, k, ["笔记"], 5, 2, ["belief"])
         return step, [turns[-1] for _, turns, _ in sent.calls], sent.schemas
 
     def test_lookup_is_granted_within_the_budget_and_its_reason_kept(self) -> None:
@@ -402,9 +441,9 @@ class NotesStepTest(unittest.TestCase):
     def test_while_lookup_is_offered_the_answer_is_either_a_request_or_the_report(
         self,
     ) -> None:
-        offered, closed = reader_test.notes_schema(
-            ["belief"], 2
-        ), reader_test.notes_schema(["belief"], 0)
+        offered, closed = reader.notes_schema(["belief"], 2), reader.notes_schema(
+            ["belief"], 0
+        )
         self.assertIsNone(
             schema.mismatch({"result": {"lookback": [1], "why": "查"}}, offered)
         )
@@ -460,7 +499,7 @@ class ReportTest(unittest.TestCase):
             ),
         ]
         self.assertEqual(
-            reader_test.opinion_lines(KEY, runs),
+            report.opinion_lines(KEY, runs),
             [
                 "\nQ1: 槽编号从 0 开始对排查有什么影响？",
                 "- out/a/whole-argon.json: 想问 flip 要不要关",
@@ -472,9 +511,7 @@ class ReportTest(unittest.TestCase):
             path.write_text(json.dumps(runs[0][1], ensure_ascii=False))
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                reader_test.report(
-                    reader_test.argparse.Namespace(runs=[str(path)], key=None)
-                )
+                reader_test.cmd_report(argparse.Namespace(runs=[str(path)], key=None))
         self.assertIn("[questions] Q: 槽的编号是什么？ A: 下标", printed.getvalue())
 
     def test_report_aggregates_heterogeneous_snapshots_general_open_and_error_states(
@@ -485,7 +522,7 @@ class ReportTest(unittest.TestCase):
                 "out/g1/whole-a.json",
                 {
                     "open_questions": ["题A", "题B"],
-                    "general_open": reader_test.GENERAL_OPEN_AFTER,
+                    "general_open": reader.GENERAL_OPEN_AFTER,
                     "steps": [
                         {
                             "k": "opinions",
@@ -506,7 +543,7 @@ class ReportTest(unittest.TestCase):
                 "out/g2/whole-b.json",
                 {
                     "open_questions": ["题B", "题C"],
-                    "general_open": reader_test.GENERAL_OPEN_AFTER,
+                    "general_open": reader.GENERAL_OPEN_AFTER,
                     "steps": [
                         {
                             "k": "opinions",
@@ -528,7 +565,7 @@ class ReportTest(unittest.TestCase):
                 "out/g3/whole-c.json",
                 {
                     "open_questions": [],
-                    "general_open": reader_test.GENERAL_OPEN_ALONE,
+                    "general_open": reader.GENERAL_OPEN_ALONE,
                     "steps": [
                         {"k": "opinions", "reply": {"raw": "not json"}},
                         {"k": "general_open", "reply": {"opinion": "单独总"}},
@@ -537,7 +574,7 @@ class ReportTest(unittest.TestCase):
             ),
         ]
         # Passing KEY must NOT overwrite g3's explicit empty open_questions snapshot.
-        lines = reader_test.opinion_lines(KEY, runs)
+        lines = report.opinion_lines(KEY, runs)
         self.assertEqual(
             lines,
             [
@@ -554,10 +591,10 @@ class ReportTest(unittest.TestCase):
                 "- out/g1/whole-a.json: 布尔",
                 "\n（未提供定向开放题题干）",
                 "- out/g3/whole-c.json: [未输出有效 JSON]",
-                f"\n默认开放题：{reader_test.GENERAL_OPEN_AFTER}",
+                f"\n默认开放题：{reader.GENERAL_OPEN_AFTER}",
                 "- out/g1/whole-a.json: 总1",
                 "- out/g2/whole-b.json: [被拒答：cyber]",
-                f"\n默认开放题：{reader_test.GENERAL_OPEN_ALONE}",
+                f"\n默认开放题：{reader.GENERAL_OPEN_ALONE}",
                 "- out/g3/whole-c.json: 单独总",
             ],
         )
@@ -569,7 +606,7 @@ class ReportTest(unittest.TestCase):
                 paths.append(str(p))
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                reader_test.report(reader_test.argparse.Namespace(runs=paths, key=None))
+                reader_test.cmd_report(argparse.Namespace(runs=paths, key=None))
         out = printed.getvalue()
         self.assertIn("## 开放题（不计分，仅供参考）", out)
         self.assertIn(
@@ -580,10 +617,10 @@ class ReportTest(unittest.TestCase):
     def test_whole_mode_uses_backrefs_and_report_reads_both_backrefs_and_legacy_reread(
         self,
     ) -> None:
-        self.assertIn("backrefs", reader_test.WHOLE_FIELDS)
-        self.assertIn("backrefs", reader_test.WHOLE_SCHEMAS)
-        self.assertNotIn("reread", reader_test.WHOLE_FIELDS)
-        self.assertNotIn("reread", reader_test.WHOLE_SCHEMAS)
+        self.assertIn("backrefs", reader.WHOLE_FIELDS)
+        self.assertIn("backrefs", reader.WHOLE_SCHEMAS)
+        self.assertNotIn("reread", reader.WHOLE_FIELDS)
+        self.assertNotIn("reread", reader.WHOLE_SCHEMAS)
         runs = [
             {
                 "steps": [
@@ -610,7 +647,7 @@ class ReportTest(unittest.TestCase):
                 paths.append(str(p))
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
-                reader_test.report(reader_test.argparse.Namespace(runs=paths, key=None))
+                reader_test.cmd_report(argparse.Namespace(runs=paths, key=None))
         out = printed.getvalue()
         self.assertIn("[3] backrefs: 核对前文编号", out)
         self.assertIn("[2] backrefs: 旧结果回溯", out)
@@ -639,7 +676,7 @@ class UsageTest(unittest.TestCase):
             {"usage": [{"attribution": {"items": {"msg_1": {"input_tokens": 7}}}}]},
             {"k": "old run without usage"},
         ]
-        line = reader_test.usage_line(steps)
+        line = report.steps_usage_line(steps)
         self.assertIn("calls=4", line)
         self.assertIn("prompt_tokens=200", line)
         self.assertIn("prompt_tokens_details.cached_tokens=40", line)
@@ -648,7 +685,7 @@ class UsageTest(unittest.TestCase):
 
 class SplitTest(unittest.TestCase):
     def test_list_number_stays_with_its_item(self) -> None:
-        units = reader_test.split_units(
+        units = materials.split_units(
             "On six paths:\n\n1. Image rects. They stay open.\n2. Converted frames.\n"
         )
         self.assertEqual(
@@ -662,7 +699,7 @@ class SplitTest(unittest.TestCase):
         )
 
     def test_initials_do_not_end_a_sentence(self) -> None:
-        units = reader_test.split_units(
+        units = materials.split_units(
             "P.S. Since changes are reviewed here, e.g. this one. Next.\n"
         )
         self.assertEqual(
@@ -675,7 +712,11 @@ class SplitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             image = Path(d, "a.png")
             image.write_bytes(b"\x89PNG")
-            units = reader_test.split_units(
+            svg = Path(d, "diagram.svg")
+            svg.write_text("<svg><text>第一句。第二句。</text></svg>")
+            plain = Path(d, "README")
+            plain.write_text("第一句。第二句。")
+            units = materials.split_units(
                 "第一句。\n\n![图](a.png)\n\n![远程](https://x.example/y.png)\n",
                 Path(d),
             )
@@ -687,6 +728,11 @@ class SplitTest(unittest.TestCase):
                     "![远程](https://x.example/y.png)",
                 ],
             )
+            self.assertEqual(
+                materials.split_file(svg),
+                [Media(str(svg.resolve()), "text/plain")],
+            )
+            self.assertEqual(materials.split_file(plain), ["第一句。", "第二句。"])
             with (
                 contextlib.chdir(d),
                 mock.patch.object(

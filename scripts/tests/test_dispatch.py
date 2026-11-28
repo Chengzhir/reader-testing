@@ -35,8 +35,8 @@ def entry(
     )
 
 
-def user(text: str, system: str = "") -> Turn:
-    return conversation.user_turn([(text, False)], system)
+def user(text: str) -> Turn:
+    return conversation.user_turn([(text, False)])
 
 
 def answer(
@@ -82,7 +82,7 @@ class ReplayTest(unittest.TestCase):
                 ),
                 user("q3"),
                 answer("anthropic", "无签名", raw=unsigned, thinking="旧想"),
-                user("q4", system="追加"),
+                user("q4"),
             ],
         )
         body = wire.body(entry("anthropic", model="m2"), conv, "high", search=False)
@@ -96,11 +96,7 @@ class ReplayTest(unittest.TestCase):
             ],
         )
         self.assertEqual(messages[5]["content"], unsigned)
-        # An instruction added later follows its user turn, so the prefix before it stays as it was.
-        self.assertEqual(
-            (messages[-2]["role"], messages[-1]),
-            ("user", {"role": "system", "content": "追加"}),
-        )
+        self.assertEqual(messages[-1]["role"], "user")
         self.assertEqual(
             (body["system"], body["thinking"]),
             ("规则", {"type": "adaptive", "display": "summarized"}),
@@ -124,7 +120,7 @@ class ReplayTest(unittest.TestCase):
                 answer("openai-responses", "答", model="old", raw=items),
                 user("q2"),
                 answer("anthropic", "克答", thinking="克想"),
-                user("q3", system="追加"),
+                user("q3"),
             ],
         )
         body = wire.body(entry("openai-responses"), conv, None, search=True)
@@ -135,7 +131,7 @@ class ReplayTest(unittest.TestCase):
         )
         self.assertEqual(
             (body["instructions"], body["reasoning"]),
-            ("规则\n\n追加", {"summary": "auto"}),
+            ("规则", {"summary": "auto"}),
         )
 
     def test_gemini_goes_on_from_its_endpoint_s_latest_interaction_with_later_turns_as_steps(
@@ -148,7 +144,7 @@ class ReplayTest(unittest.TestCase):
                 answer("gemini-interactions", "g1", interaction_id="i1"),
                 user("q2"),
                 answer("anthropic", "c2", thinking="c想"),
-                user("q3", system="追加"),
+                user("q3"),
             ],
         )
         body = wire.body(
@@ -165,7 +161,7 @@ class ReplayTest(unittest.TestCase):
         )
         self.assertEqual(
             (body["system_instruction"], body["tools"]),
-            ("规则\n\n追加", [{"type": "google_search"}, {"type": "url_context"}]),
+            ("规则", [{"type": "google_search"}, {"type": "url_context"}]),
         )
 
     def test_search_tools_go_with_a_searching_turn_and_claude_keeps_them_with_search_turned_off(
@@ -305,7 +301,7 @@ class AgyTest(unittest.TestCase):
     def text(request: agy.Request) -> str:
         return "".join(p for p in request.pieces if isinstance(p, str))
 
-    def test_a_turn_goes_on_in_the_latest_conversation_with_later_turns_and_added_instructions_as_text(
+    def test_a_turn_goes_on_in_the_latest_conversation_with_later_turns_as_text(
         self,
     ) -> None:
         conv = Conversation(
@@ -315,7 +311,7 @@ class AgyTest(unittest.TestCase):
                 self.held("c1", agy.tools(True, False)),
                 user("q2"),
                 answer("anthropic", "克答", thinking="克想"),
-                user("q3", system="追加"),
+                user("q3"),
             ],
         )
         request = agy.request(self.AGY, conv, search=False, schema=None)
@@ -330,21 +326,18 @@ class AgyTest(unittest.TestCase):
             text,
         )
         self.assertNotIn("甲答", text)
-        self.assertIn(
-            "<additional_instructions>\n追加\n</additional_instructions>", text
-        )
         self.assertTrue(text.endswith("<current_turn>\nq3\n</current_turn>"))
 
-    def test_a_new_conversation_takes_every_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(
+    def test_a_new_conversation_takes_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(
         self,
     ) -> None:
         conv = Conversation(
-            "规则", [user("q1", system="追加"), answer("anthropic", "克答"), user("q2")]
+            "规则", [user("q1"), answer("anthropic", "克答"), user("q2")]
         )
         request = agy.request(self.AGY, conv, search=False, schema={"type": "object"})
         self.assertEqual(
             (request.conversation, request.instruction, request.tools),
-            (None, "规则\n\n追加", ("view_file", "search_web", "finish")),
+            (None, "规则", ("view_file", "search_web", "finish")),
         )
         self.assertIn("<history>", self.text(request))
         self.assertIn(
@@ -532,25 +525,6 @@ class AsTextTest(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             self.send(conv, entry("anthropic"), replies.Unverified("bad", 1))
-
-    def test_with_an_added_instruction_every_claude_answer_goes_as_text(self) -> None:
-        conv = Conversation(
-            "",
-            [
-                user("q1"),
-                answer("anthropic", "a1", raw=SIGNED),
-                user("q2", system="追加"),
-                answer("anthropic", "a2", raw=SIGNED),
-                user("q3"),
-            ],
-        )
-        self.send(
-            conv, entry("anthropic"), replies.Unverified("bad", 3), Reply("ok", ({},))
-        )
-        self.assertEqual(
-            [t.get("as_text") for t in conv.turns if t["role"] == "assistant"],
-            [True, True],
-        )
 
     def test_gpt_sends_only_the_answer_holding_the_named_item_as_text(self) -> None:
         def items(n: int) -> list[dict[str, Any]]:

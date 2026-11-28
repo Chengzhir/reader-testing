@@ -12,7 +12,6 @@ from reader_testing.conversation import (
     Conversation,
     Piece,
     Turn,
-    instructions,
     merged,
     same_endpoint,
     turn_segments,
@@ -149,8 +148,7 @@ def _marker(entry: Entry) -> Body | None:
 
 
 def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list[Body]:
-    """The messages. An answer of this endpoint goes as it came; an instruction a user turn adds follows that turn as a
-    mid-conversation system message. Breakpoints go where the segments mark them and, unless
+    """The messages. An answer of this endpoint goes as it came. Breakpoints go where the segments mark them and, unless
     the last turn should not be cached, at the end of the last user turn."""
     marker = _marker(entry)
     messages: list[Body] = []
@@ -184,8 +182,6 @@ def _anthropic_messages(entry: Entry, conv: Conversation, advance: bool) -> list
         ):
             blocks[-1] = blocks[-1] | {"cache_control": marker}
         messages.append({"role": "user", "content": blocks})
-        if system := turn.get("system"):
-            messages.append({"role": "system", "content": system})
     # Anthropic takes at most four breakpoints; the earliest go first, the latest ones are where later calls read.
     marked = [
         b
@@ -329,8 +325,8 @@ def body(
                 "reasoning": {"summary": "auto"}
                 | ({"effort": effort} if effort else {}),
             }
-            if combined := instructions(conv):
-                out["instructions"] = combined
+            if conv.system:
+                out["instructions"] = conv.system
             if "max_tokens" in entry:
                 out["max_output_tokens"] = entry["max_tokens"]
             if schema:
@@ -360,8 +356,8 @@ def body(
                 "stream": True,
                 "generation_config": generation,
             }
-            if combined := instructions(conv):
-                out["system_instruction"] = combined
+            if conv.system:
+                out["system_instruction"] = conv.system
             if previous:
                 out["previous_interaction_id"] = previous
             if schema:

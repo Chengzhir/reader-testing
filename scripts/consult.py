@@ -5,14 +5,14 @@
 # ///
 """Consult a model from the reader-testing config in a conversation kept on disk.
 
-usage: uv run consult.py ask [options] <conversation> <message.md> [attachment ...]
-options: --endpoint NAME --model MODEL --config PATH --effort LEVEL --no-search --system PATH ... --out DIR
+usage: uv run consult.py [options] <conversation> <message.md> [attachment ...]
+options: --endpoint NAME --model MODEL --config PATH --effort LEVEL --no-search --persona PATH ... --out DIR
 
 The conversation lives in <out>/conv_<conversation>.json, each reply in <out>/reply_<conversation>_<n>.md with the
-sources the model cited listed at its end. The system instructions are fixed when the conversation is created; --system
-on a later turn adds an instruction from that turn on. A reader-testing run saves its reader's conversation the same
-way, so the reader can be asked further. Attachments are sent from copies named by their content in
-<out>/consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
+sources the model cited listed at its end. A new conversation requires --persona (repeatable to concatenate files in
+order, or none for no persona); continuing an existing conversation rejects --persona. A reader-testing run saves its
+reader's conversation the same way, so the reader can be asked further. Attachments are sent from copies named by their
+content in <out>/consult_attachments/, so a later turn shows the model what it saw even if the original file changes.
 """
 
 import argparse
@@ -28,11 +28,10 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from reader_testing import conversation, dispatch, endpoints, replies
+from reader_testing import cli_support, conversation, dispatch, endpoints, replies
 from reader_testing.conversation import Conversation, Media, Segment
 from reader_testing.endpoints import Entry
 
-RULES = Path(__file__).resolve().parent.parent / "rules"
 REDIRECT_TIMEOUT = 10
 # Google's grounding links, as a citation's address or written into an answer (agy writes them as Markdown links).
 REDIRECT = re.compile(
@@ -110,56 +109,37 @@ def with_sources(
     return f"{text}\n\n来源：\n{sources}\n"
 
 
-def instructions(paths: list[str] | None) -> str:
-    """The text of the system instruction files in order; none gives no instruction."""
-    if paths == ["none"]:
-        return ""
-    return "\n\n".join(
-        Path(p).read_text().strip() for p in paths or [str(RULES / "consult.md")]
-    )
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="与配置文件中某个接口上的模型多轮对话，用于征询意见、按写作规则审读文本，或继续向读者测试中的读者提问。"
     )
-    commands = ap.add_subparsers(dest="command", required=True)
-    ask = commands.add_parser(
-        "ask", help="发送一条消息：对话记录不存在时创建新对话，已存在时续接该对话"
+    cli_support.add_model_args(
+        ap,
+        endpoint_required=False,
+        endpoint_help="配置文件 endpoints 中的接口名称；未指定时，新对话使用 endpoints 中的第一个接口，续接对话沿用原接口",
+        model_help="临时改用该接口上的其他模型；未指定时，新对话使用配置中的 model，续接对话沿用原模型",
+        effort_help="推理强度；未指定时读取该接口配置中的 effort；设为 default 表示不传思考参数",
     )
-    ask.add_argument(
-        "--endpoint",
-        help="配置文件 endpoints 中的接口名称；未指定时，新对话使用 endpoints 中的第一个接口，续接对话沿用原接口",
-    )
-    ask.add_argument(
-        "--model",
-        help="临时改用该接口上的其他模型；未指定时，新对话使用配置中的 model，续接对话沿用原模型",
-    )
-    ask.add_argument("--config", help="配置文件路径")
-    ask.add_argument(
-        "--effort",
-        help="推理强度；未指定时读取该接口配置中的 effort；设为 default 表示不传思考参数",
-    )
-    ask.add_argument(
+    ap.add_argument(
         "--no-search",
         dest="search",
         action="store_false",
         help="本轮关闭联网搜索；配置中 search 为 false 的接口始终不启用联网搜索",
     )
-    ask.add_argument(
-        "--system",
+    ap.add_argument(
+        "--persona",
         action="append",
-        help="系统指令文件路径，可重复传入并按顺序拼接；新对话未指定时默认使用 rules/consult.md，传入 none 表示不设系统指令；"
-        "续接对话时传入则会作为自本轮起生效的追加指令",
+        help="人设文件路径，可重复传入并按顺序拼接；新建对话时必须指定（常规征询可传 rules/consult.md，传入 none 表示不设人设）；"
+        "续接已有对话时不得传入",
     )
-    ask.add_argument(
+    ap.add_argument(
         "--out", default=".", help="保存对话记录与回复文件的目录，默认为当前目录"
     )
-    ask.add_argument(
+    ap.add_argument(
         "name", help="对话名称（用于生成 conv_<名称>.json 与 reply_<名称>_<轮次>.md）"
     )
-    ask.add_argument("message", help="本轮发送的消息正文文件路径")
-    ask.add_argument(
+    ap.add_argument("message", help="本轮发送的消息正文文件路径")
+    ap.add_argument(
         "attachments",
         nargs="*",
         help="随消息发送的附件路径；可按 UTF-8 解码的文件直接作为文本发送，其余文件按扩展名判断类型",
@@ -178,20 +158,26 @@ def main() -> None:
         name,
         a.model or (conv.model if conv and same else None),
     )
-    effort: str | None = (
-        None if a.effort == "default" else a.effort or entry.get("effort")
-    )
-    added = ""
+    effort = cli_support.resolve_effort(a.effort, entry)
     if conv is None:
-        conv = Conversation(instructions(a.system), endpoint=name, model=entry["model"])
+        if not a.persona:
+            raise SystemExit(
+                "新建对话必须通过 --persona 指定人设文件（常规征询可传 rules/consult.md，不设人设请传 --persona none）。"
+            )
+        conv = Conversation(
+            conversation.load_persona(a.persona, allow_none=True),
+            endpoint=name,
+            model=entry["model"],
+        )
     else:
-        added = instructions(a.system) if a.system else ""
+        if a.persona:
+            raise SystemExit(
+                "续接已有对话时不能再传入 --persona；对话的人设在创建时确定。"
+            )
         conv.endpoint, conv.model = name, entry["model"]
     files = [snapshot(f, out / "consult_attachments") for f in a.attachments]
     conv.turns.append(
-        conversation.user_turn(
-            segments(Path(a.message).read_text(), files), system=added
-        )
+        conversation.user_turn(segments(Path(a.message).read_text(), files))
     )
     started = time.time()
     try:
@@ -202,9 +188,7 @@ def main() -> None:
             effort,
             search=a.search,
             on_start=lambda started: print(f"[{started}]", file=sys.stderr, flush=True),
-            on_retry=lambda n, e: print(
-                f"[retry {n}: {e}]", file=sys.stderr, flush=True
-            ),
+            on_retry=cli_support.log_retry,
         )
     except (replies.Retryable, RuntimeError) as e:
         sys.exit(f"{name}（{entry['model']}）的请求失败：{e}")
@@ -226,13 +210,9 @@ def main() -> None:
             with_sources(reply.text, reply.citations, targets),
         )
     )
-    flat: dict[str, int | float] = {}
-    for usage in reply.usage:
-        for k, v in usage.items():
-            if not isinstance(v, bool) and isinstance(v, (int, float)):
-                flat[k] = flat.get(k, 0) + v
     print(
-        f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} searches={reply.searches} usage={flat}]\n"
+        f"[elapsed={time.time() - started:.0f}s saved={reply_path.name} effort={effort or 'default'} "
+        f"searches={reply.searches} {replies.usage_line(reply.usage)}]\n"
     )
     print(reply_path.read_text())
 

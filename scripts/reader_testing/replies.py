@@ -3,8 +3,9 @@
 This module has no third-party imports so CLI backends and callers do not pull in HTTP SDKs.
 """
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 type Event = dict[str, Any]
 type Usage = dict[str, Any]
@@ -60,3 +61,30 @@ class Reply:
     raw: tuple[dict[str, Any], ...] = ()
     paused: bool = False
     thinking: str = ""
+
+
+def usage_line(usages: Iterable[Mapping[str, Any]]) -> str:
+    """Summarizes provider usage dicts across calls, flattening one level of nested detail dicts."""
+    calls, total = 0, dict[str, float]()
+
+    def add(prefix: str, obj: Mapping[str, Any]) -> None:
+        for name, value in obj.items():
+            match value:
+                case bool():
+                    pass
+                case int() | float():
+                    total[prefix + name] = total.get(prefix + name, 0) + value
+                # Usage objects nest one level of details; a deeper map, such as a relay's per-item attribution, is keyed by ids.
+                case dict() if not prefix:
+                    add(f"{name}.", cast(Mapping[str, Any], value))
+                case _:
+                    pass
+
+    for usage in usages:
+        calls += 1
+        add("", usage)
+    metrics = " ".join(
+        f"{k}={round(v, 4) if isinstance(v, float) else v}"
+        for k, v in sorted(total.items())
+    )
+    return f"usage: calls={calls} {metrics}" if metrics else f"usage: calls={calls}"
