@@ -308,7 +308,7 @@ class AgyTest(unittest.TestCase):
             "规则",
             [
                 user("q1"),
-                self.held("c1", agy.tools(True, False)),
+                self.held("c1", agy.tools(True)),
                 user("q2"),
                 answer("anthropic", "克答", thinking="克想"),
                 user("q3"),
@@ -318,7 +318,7 @@ class AgyTest(unittest.TestCase):
         text = self.text(request)
         self.assertEqual(
             (request.conversation, request.instruction, request.tools),
-            ("c1", "", agy.tools(True, False)),
+            ("c1", "", ("view_file", "search_web", "finish")),
         )
         self.assertIn("<history>", text)
         self.assertIn(
@@ -328,24 +328,32 @@ class AgyTest(unittest.TestCase):
         self.assertNotIn("甲答", text)
         self.assertTrue(text.endswith("<current_turn>\nq3\n</current_turn>"))
 
-    def test_a_new_conversation_takes_instruction_earlier_turns_as_text_and_search_even_for_a_turn_that_does_not(
+    def test_a_new_conversation_includes_all_supported_tools_by_default(
         self,
     ) -> None:
         conv = Conversation(
             "规则", [user("q1"), answer("anthropic", "克答"), user("q2")]
         )
-        request = agy.request(self.AGY, conv, search=False, schema={"type": "object"})
+        read_req = agy.request(self.AGY, conv, search=False, schema={"type": "object"})
         self.assertEqual(
-            (request.conversation, request.instruction, request.tools),
+            (read_req.conversation, read_req.instruction, read_req.tools),
             (None, "规则", ("view_file", "search_web", "finish")),
         )
-        self.assertIn("<history>", self.text(request))
+        chat_req = agy.request(self.AGY, conv, search=False, schema=None)
+        self.assertEqual(
+            (chat_req.conversation, chat_req.instruction, chat_req.tools),
+            (None, "规则", ("view_file", "search_web", "finish")),
+        )
+        no_search_entry = cast(Entry, {**self.AGY, "search": False})
+        no_search_req = agy.request(no_search_entry, conv, search=True, schema=None)
+        self.assertEqual(no_search_req.tools, ("view_file", "finish"))
+        self.assertIn("<history>", self.text(read_req))
         self.assertIn(
             "<user>\nq1\n</user>\n<your_response>\n克答\n</your_response>",
-            self.text(request),
+            self.text(read_req),
         )
         self.assertTrue(
-            self.text(request).endswith("<current_turn>\nq2\n</current_turn>")
+            self.text(read_req).endswith("<current_turn>\nq2\n</current_turn>")
         )
         self.assertEqual(
             agy.request(
@@ -354,23 +362,34 @@ class AgyTest(unittest.TestCase):
             ["q"],
         )
 
-    def test_a_turn_needing_a_tool_its_conversation_lacks_is_an_error(self) -> None:
-        conv = Conversation(
-            "规则", [user("q1"), self.held("c1", agy.tools(True, False)), user("q2")]
+    def test_continuing_reuses_conversation_across_search_and_schema_and_fails_if_tool_missing(
+        self,
+    ) -> None:
+        full_conv = Conversation(
+            "规则", [user("q1"), self.held("c1", agy.tools(True)), user("q2")]
         )
+        for search, schema_obj in (
+            (True, None),
+            (False, None),
+            (False, {"type": "object"}),
+            (True, {"type": "object"}),
+        ):
+            kept = agy.request(self.AGY, full_conv, search=search, schema=schema_obj)
+            self.assertEqual(
+                (kept.conversation, kept.tools),
+                ("c1", ("view_file", "search_web", "finish")),
+            )
+        legacy_conv = Conversation(
+            "规则", [user("q1"), self.held("c2", ("view_file",)), user("q2")]
+        )
+        with self.assertRaisesRegex(RuntimeError, "search_web"):
+            agy.request(self.AGY, legacy_conv, search=True, schema=None)
         with self.assertRaisesRegex(RuntimeError, "finish"):
-            agy.request(self.AGY, conv, search=True, schema={"type": "object"})
-        reader = Conversation(
-            "规则", [user("q1"), self.held("c1", agy.tools(True, True)), user("q2")]
-        )
-        self.assertEqual(
-            agy.request(self.AGY, reader, search=True, schema=None).conversation,
-            "c1",
-        )
+            agy.request(self.AGY, legacy_conv, search=False, schema={"type": "object"})
 
     def test_a_conversation_agy_no_longer_has_is_sent_again_as_text(self) -> None:
         conv = Conversation(
-            "规则", [user("q1"), self.held("c1", agy.tools(False, False)), user("q2")]
+            "规则", [user("q1"), self.held("c1", agy.tools(True)), user("q2")]
         )
         requests: list[agy.Request] = []
 
@@ -525,6 +544,48 @@ class AsTextTest(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             self.send(conv, entry("anthropic"), replies.Unverified("bad", 1))
+
+    def test_anthropic_drop_thinking_does_not_mark_other_endpoints_as_text(
+        self,
+    ) -> None:
+        conv = Conversation(
+            "",
+            [
+                user("q1"),
+                answer(
+                    "gemini-interactions",
+                    "g1",
+                    base_url="http://g/v1beta",
+                    interaction_id="i1",
+                    thinking="想",
+                ),
+                user("q2"),
+            ],
+        )
+        reply, bodies = self.send(
+            conv,
+            entry("anthropic"),
+            replies.Unverified("bad", 1),
+            Reply("ok", ({},)),
+        )
+        self.assertEqual(reply.text, "ok")
+        self.assertEqual(
+            bodies[1]["messages"][1]["content"], [{"type": "text", "text": "g1"}]
+        )
+        self.assertEqual(
+            (conv.turns[1].get("as_text"), conv.turns[1].get("drop_thinking")),
+            (None, True),
+        )
+        # Switching back to Gemini still resumes interaction i1.
+        conv.turns.append(answer("anthropic", "ok"))
+        conv.turns.append(user("q3"))
+        gemini_body = wire.body(
+            entry("gemini-interactions", base_url="http://g/v1beta"),
+            conv,
+            None,
+            search=False,
+        )
+        self.assertEqual(gemini_body.get("previous_interaction_id"), "i1")
 
     def test_gpt_sends_only_the_answer_holding_the_named_item_as_text(self) -> None:
         def items(n: int) -> list[dict[str, Any]]:

@@ -82,20 +82,22 @@ class Turn(TypedDict):
 
 @dataclass(slots=True)
 class Conversation:
-    """A system instruction and turns; turns alternate user and assistant, a user turn last when sent. endpoint and
-    model name the config entry the conversation is held with, so a later turn can go on with the same.
+    """A system instruction and turns; turns alternate user and assistant, a user turn last when sent. endpoint, model
+    and effort record the config used for the conversation, so a later turn can go on with the same.
     """
 
     system: str = ""
     turns: list[Turn] = field(default_factory=lambda: list[Turn]())
     endpoint: str = ""
     model: str = ""
+    effort: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
             "system": self.system,
             "endpoint": self.endpoint,
             "model": self.model,
+            "effort": self.effort,
             "turns": self.turns,
         }
 
@@ -106,6 +108,7 @@ class Conversation:
             cast(list[Turn], data.get("turns", [])),
             data.get("endpoint", ""),
             data.get("model", ""),
+            cast(str | None, data.get("effort")),
         )
 
     @classmethod
@@ -129,17 +132,9 @@ def user_turn(segments: Sequence[Segment]) -> Turn:
     return {"role": "user", "text": text, "segments": pieces}
 
 
-def load_persona(paths: Sequence[str], *, allow_none: bool = False) -> str:
-    """Reads and joins persona files in order; supports a sole 'none' entry when allow_none is True."""
-    if not paths:
-        raise SystemExit("必须通过 --persona 指定人设文件。")
-    if "none" in paths:
-        if not allow_none:
-            raise SystemExit("此处不支持 --persona none，请提供人设文件路径。")
-        if len(paths) > 1:
-            raise SystemExit("--persona none 不能与其他人设文件同时传入。")
-        return ""
-    return "\n\n".join(Path(p).read_text().strip() for p in paths)
+def join_files(paths: Sequence[str | Path]) -> str:
+    """Reads and joins text files in order, separated by a blank line."""
+    return "\n\n".join(text for p in paths if (text := Path(p).read_text().strip()))
 
 
 def turn_segments(turn: Turn) -> list[Segment]:

@@ -127,7 +127,7 @@ def load_key(path: Path) -> Key:
         if norm in BUILTIN_GENERAL_NORMS:
             raise SystemExit(
                 f"{path} 中的 open_questions[第 {i} 项] 与脚本自带的默认开放题重复，请从 open_questions 中删去该项"
-                "（open_questions 仅填写定向开放题；不需要默认开放题时，另传 --no-open-questions）。"
+                "（open_questions 仅填写定向开放题）。"
             )
         if norm in seen_open:
             raise SystemExit(

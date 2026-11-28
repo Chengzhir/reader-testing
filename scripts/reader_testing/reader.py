@@ -1,12 +1,12 @@
 """Reader-testing prompts, JSON schemas, and execution loops for whole, incremental, and notes modes."""
 
 import json
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from reader_testing import cli_support, conversation, dispatch, replies
+from reader_testing import conversation, dispatch
 from reader_testing.conversation import Conversation, Media, Segment
 from reader_testing.endpoints import Entry
 from reader_testing.materials import Key, Unit
@@ -142,21 +142,19 @@ def ask(
     effort: str | None,
     schema: Body,
     advance: bool = True,
+    on_retry: Callable[[int, Exception], None] | None = None,
 ) -> tuple[Parsed, list[Usage]]:
     """Adds a user turn and gets its answer, given in JSON that conforms to schema, with the usage of the call. A
     refused turn leaves the conversation as it was."""
     conv.turns.append(conversation.user_turn(segments))
-    try:
-        reply = dispatch.send(
-            entry,
-            conv,
-            effort,
-            advance=advance,
-            schema=schema,
-            on_retry=cli_support.log_retry,
-        )
-    except (replies.Retryable, RuntimeError) as e:
-        raise SystemExit(f"{entry['model']} 请求失败：{e}") from None
+    reply = dispatch.send(
+        entry,
+        conv,
+        effort,
+        advance=advance,
+        schema=schema,
+        on_retry=on_retry,
+    )
     # A refusal is reported, not worked around: changing the request is the caller's decision.
     if reply.refusal:
         conv.turns.pop()
@@ -166,19 +164,25 @@ def ask(
 
 
 @dataclass
-class Run:
-    """A run's result and the reader's conversation, both written out after every step."""
+class ReadingRun:
+    """A controlled reading run's result and the reader's conversation, both persisted after every step."""
 
     entry: Entry
     effort: str | None
     path: Path
     conv: Conversation
     result: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
+    on_retry: Callable[[int, Exception], None] | None = None
+
+    @property
+    def conv_path(self) -> Path:
+        return self.path.parent / "sessions" / self.path.name
 
     def record(self, step: Step) -> Step:
         self.result["steps"].append(step)
         self.path.write_text(json.dumps(self.result, ensure_ascii=False, indent=1))
-        self.conv.save(self.path.with_name(f"conv_{self.path.stem}.json"))
+        if self.conv.turns:
+            self.conv.save(self.conv_path)
         if "refusal" in step["reply"]:
             raise Declined(step)
         return step
@@ -192,7 +196,13 @@ class Run:
     ) -> Parsed:
         """One turn of the conversation; the last turn of a run leaves no cache breakpoint for a later call to read."""
         reply, usage = ask(
-            self.entry, self.conv, segments, self.effort, schema, advance=not last
+            self.entry,
+            self.conv,
+            segments,
+            self.effort,
+            schema,
+            advance=not last,
+            on_retry=self.on_retry,
         )
         return self.record({"k": k, "reply": reply, "usage": usage})["reply"]
 
@@ -224,11 +234,9 @@ def material(units: Sequence[Unit]) -> list[Segment]:
     ]
 
 
-def after_reading(
-    fields: Collection[str], key: Key, cite: str, general_open: bool = True
-) -> list[Asked]:
+def after_reading(fields: Collection[str], key: Key, cite: str) -> list[Asked]:
     """The turns after reading, in order: the restatement, the questions, any directed open questions,
-    and optionally the catch-all open question."""
+    and the catch-all open question."""
     turns: list[Asked] = []
     if "restatement" in fields:
         turns.append(("restatement", RESTATE, RESTATED))
@@ -252,19 +260,20 @@ def after_reading(
                 OPINED,
             )
         )
-    if general_open:
-        stem = GENERAL_OPEN_AFTER if directed else GENERAL_OPEN_ALONE
-        turns.append(
-            (
-                "general_open",
-                GENERAL_OPEN.format(stem=stem, cite=cite),
-                GENERAL_OPINED,
-            )
+    stem = GENERAL_OPEN_AFTER if directed else GENERAL_OPEN_ALONE
+    turns.append(
+        (
+            "general_open",
+            GENERAL_OPEN.format(stem=stem, cite=cite),
+            GENERAL_OPINED,
         )
+    )
     return turns
 
 
-def ask_turns(run: Run, turns: Sequence[Asked], lead: Sequence[Segment] = ()) -> None:
+def ask_turns(
+    run: ReadingRun, turns: Sequence[Asked], lead: Sequence[Segment] = ()
+) -> None:
     """Asks the turns in order; lead (the material, or the notes) goes with the first."""
     for i, (k, text, schema) in enumerate(turns):
         run.turn(
@@ -279,7 +288,6 @@ def whole_turns(
     units: Sequence[Unit],
     fields: Collection[str],
     key: Key,
-    general_open: bool = True,
 ) -> list[Asked]:
     names = [name for name in WHOLE_FIELDS if name in fields]
     asked = REPORT.format(
@@ -290,9 +298,7 @@ def whole_turns(
         if names
         else []
     )
-    after = after_reading(
-        fields, key, "涉及具体内容时写出单元编号", general_open=general_open
-    )
+    after = after_reading(fields, key, "涉及具体内容时写出单元编号")
     if not names and after and (vis := visual(units, ())):
         k, text, schema = after[0]
         after[0] = (k, text + vis, schema)
@@ -300,18 +306,15 @@ def whole_turns(
 
 
 def run_incremental(
-    run: Run,
+    run: ReadingRun,
     units: Sequence[Unit],
     fields: Collection[str],
     key: Key,
-    general_open: bool = True,
 ) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     asked = UNIT_ASK.format(fields="\n".join(UNIT_FIELDS[name] for name in names))
     schema = record(**{name: UNIT_SCHEMAS[name] for name in names})
-    after = after_reading(
-        fields, key, "涉及具体内容时写出单元编号", general_open=general_open
-    )
+    after = after_reading(fields, key, "涉及具体内容时写出单元编号")
     for k, unit in enumerate(units, 1):
         lead = [(UNITS_FIRST, False)] if k == 1 else []
         run.turn(
@@ -379,7 +382,7 @@ def notes_schema(names: Sequence[str], budget: int) -> Body:
 
 
 def notes_step(
-    run: Run,
+    run: ReadingRun,
     units: Sequence[Unit],
     k: int,
     notes: list[str],
@@ -403,6 +406,7 @@ def notes_step(
             run.effort,
             notes_schema(names, budget),
             advance=False,
+            on_retry=run.on_retry,
         )
         if budget and "result" in reply:
             reply = cast(Parsed, reply["result"])
@@ -428,13 +432,12 @@ def notes_step(
 
 
 def run_notes(
-    run: Run,
+    run: ReadingRun,
     units: Sequence[Unit],
     fields: Collection[str],
     key: Key,
     cap: int,
     lookback: int,
-    general_open: bool = True,
 ) -> None:
     names = [name for name in UNIT_FIELDS if name in fields]
     notes: list[str] = []
@@ -455,8 +458,6 @@ def run_notes(
     ]
     ask_turns(
         run,
-        after_reading(
-            fields, key, "涉及具体内容时写出你记得的说法", general_open=general_open
-        ),
+        after_reading(fields, key, "涉及具体内容时写出你记得的说法"),
         lead,
     )

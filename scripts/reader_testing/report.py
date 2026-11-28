@@ -142,8 +142,7 @@ def print_report(run_paths: Sequence[str], key: Key) -> None:
                 print(
                     f"[{k}] lookback {s['lookback']}: {' | '.join(map(str, s.get('why', [])))}"
                 )
-            # Keep compatibility with older result files that recorded backrefs as reread.
-            for x in r["backrefs"] if "backrefs" in r else r.get("reread", []):
+            for x in r.get("backrefs", []):
                 print(f"[{x.get('unit')}] backrefs: {x.get('why')}")
             if "restatement" in r:
                 print(f"[{k}] restatement: {r['restatement']}")

@@ -17,7 +17,9 @@ web search (a relay that hands Anthropic's server tools back to the client, say)
 """
 
 import json
+import shutil
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast, get_args
 
@@ -132,6 +134,97 @@ def endpoint(
         )
     # load() checked protocol, base_url and model; the rest of a hand-written entry is taken as written.
     return cast(Entry, entry)
+
+
+def resolve_effort(requested: str | None, entry: Entry) -> str | None:
+    """Resolves effective thinking effort: 'default' omits effort, otherwise CLI overrides endpoint config."""
+    return None if requested == "default" else requested or entry.get("effort")
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointCheck:
+    """Static local preflight summary for one configured endpoint."""
+
+    name: str
+    protocol: str
+    model: str
+    effort: str | None
+    status: str
+    ok: bool
+
+
+def inspect_endpoint(found: dict[str, dict[str, Any]], name: str) -> EndpointCheck:
+    """Checks local prerequisites (credential files or local binaries) for one endpoint without making network calls."""
+    raw = found[name]
+    protocol = str(raw["protocol"])
+    model = str(raw["model"])
+    effort = cast(str | None, raw.get("effort"))
+    if protocol == "antigravity-cli":
+        program = str(raw.get("program") or "agy")
+        found_bin = shutil.which(program)
+        if found_bin:
+            return EndpointCheck(
+                name, protocol, model, effort, f"可执行文件存在（{found_bin}）", True
+            )
+        return EndpointCheck(
+            name, protocol, model, effort, f"未在 PATH 中找到 {program}", False
+        )
+    if protocol == "claude-cli":
+        if ssh_dest := raw.get("ssh"):
+            found_ssh = shutil.which("ssh")
+            if found_ssh:
+                return EndpointCheck(
+                    name,
+                    protocol,
+                    model,
+                    effort,
+                    f"本地 ssh 存在（远程主机 {ssh_dest}，远端命令未检查）",
+                    True,
+                )
+            return EndpointCheck(
+                name, protocol, model, effort, "未在 PATH 中找到 ssh", False
+            )
+        program = str(raw.get("program") or "claude")
+        found_bin = shutil.which(program)
+        if found_bin:
+            return EndpointCheck(
+                name, protocol, model, effort, f"可执行文件存在（{found_bin}）", True
+            )
+        return EndpointCheck(
+            name, protocol, model, effort, f"未在 PATH 中找到 {program}", False
+        )
+    if raw.get("api_key"):
+        return EndpointCheck(name, protocol, model, effort, "已配置内联 api_key", True)
+    if key_file := raw.get("api_key_file"):
+        path = Path(str(key_file)).expanduser()
+        if not path.is_file():
+            return EndpointCheck(
+                name, protocol, model, effort, f"密钥文件缺失（{path}）", False
+            )
+        if not path.read_text().strip():
+            return EndpointCheck(
+                name, protocol, model, effort, f"密钥文件为空（{path}）", False
+            )
+        return EndpointCheck(
+            name, protocol, model, effort, f"密钥文件存在（{path}）", True
+        )
+    if cred_file := raw.get("credentials_file"):
+        path = Path(str(cred_file)).expanduser()
+        if not path.is_file():
+            return EndpointCheck(
+                name, protocol, model, effort, f"凭据文件缺失（{path}）", False
+            )
+        return EndpointCheck(
+            name, protocol, model, effort, f"凭据文件存在（{path}）", True
+        )
+    return EndpointCheck(
+        name,
+        protocol,
+        model,
+        effort,
+        "缺少 api_key、api_key_file 或 credentials_file",
+        False,
+    )
 
 
 def opener(

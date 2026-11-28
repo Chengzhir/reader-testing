@@ -5,7 +5,7 @@
 # ///
 """Authorize a Google endpoint for Agent Platform's Interactions API, which takes only OAuth.
 
-usage: uv run google_oauth.py [--config PATH] <endpoint> <client_secret.json>
+usage: uv run scripts/google_oauth.py [--config PATH] <endpoint> <client_secret.json>
 
 The client secret file is the one Google Cloud gives for an OAuth client of the Desktop app type. The script opens
 Google's consent page in the browser and writes the endpoint's credentials_file as authorized_user JSON, the format

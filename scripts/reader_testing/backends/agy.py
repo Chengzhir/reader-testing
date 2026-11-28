@@ -44,13 +44,13 @@ class Request:
     schema: Body | None = None
 
 
-def tools(search: bool, finish: bool) -> tuple[str, ...]:
-    """The tools of a conversation: files to open, search, and finish, through which agy takes an answer in a JSON
-    schema."""
+def tools(searchable: bool) -> tuple[str, ...]:
+    """The tools of a conversation: files to open, search (when the endpoint allows it), and finish, through which agy
+    takes an answer in a JSON schema."""
     return (
         "view_file",
-        *(("search_web",) if search else ()),
-        *(("finish",) if finish else ()),
+        *(("search_web",) if searchable else ()),
+        "finish",
     )
 
 
@@ -70,10 +70,10 @@ def _pieces(pieces: Sequence[ConvPiece]) -> list[Piece]:
 def request(
     entry: Entry, conv: Conversation, search: bool, schema: Body | None
 ) -> Request:
-    """The last user turn for agy. A conversation keeps the tools it was created with, so a new one gets search
-    whenever the endpoint can search, and finish when its first turn asks for a schema; a turn that needs a tool its
-    conversation lacks is an error, since a new conversation in its place would not have what the provider has cached
-    of the old one."""
+    """The last user turn for agy. A conversation keeps the tools it was created with, so every new conversation gets
+    view_file, search_web (whenever the endpoint can search), and finish so later turns keep reusing the same
+    conversation and cache; a turn that needs a tool an older conversation lacks fails fast instead of silently
+    rebuilding."""
     searchable = entry.get("search", True)
     split = cli.hosted(entry, conv)
     pieces = _pieces(split.message)
@@ -81,15 +81,16 @@ def request(
         return Request(
             None,
             split.instruction,
-            tools(searchable, schema is not None),
+            tools(searchable),
             pieces,
             schema,
         )
-    if missing := [
-        tool
-        for tool in tools(search and searchable, schema is not None)
-        if tool not in split.held["tools"]
-    ]:
+    needed = (
+        "view_file",
+        *(("search_web",) if (search and searchable) else ()),
+        *(("finish",) if schema is not None else ()),
+    )
+    if missing := [tool for tool in needed if tool not in split.held["tools"]]:
         raise RuntimeError(
             f"本轮需要 {'、'.join(missing)} 工具，但 agy 对话 {split.held['conversation_id']} 创建时未启用上述工具；"
             "agy 对话的工具在创建时确定，请新建对话重新开始。"

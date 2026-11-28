@@ -178,7 +178,8 @@ def _downgraded(conv: Conversation, entry: Entry, error: Gone | Unverified) -> b
                 i for i in in_scope if wire.renders_thinking(conv.turns[i])
             ]:
                 for i in thinking:
-                    conv.turns[i]["as_text"] = True
+                    if same_endpoint(conv.turns[i], entry):
+                        conv.turns[i]["as_text"] = True
                     conv.turns[i]["drop_thinking"] = True
                 return True
             return False

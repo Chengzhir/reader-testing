@@ -608,5 +608,5 @@ def _streamed(
         raise _failure(e) from None
     except RefreshError as e:
         raise RuntimeError(
-            f"Google 凭据刷新失败：{e}。刷新令牌被撤销时，在 scripts 目录下运行 uv run google_oauth.py 重新授权。"
+            f"Google 凭据刷新失败：{e}。刷新令牌被撤销时，在技能目录运行 uv run scripts/google_oauth.py 重新授权。"
         ) from None

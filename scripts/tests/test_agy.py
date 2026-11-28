@@ -98,7 +98,7 @@ class RunTest(unittest.TestCase):
             image.write_bytes(b"\x89PNG")
             started: list[str] = []
             request = agy.Request(
-                None, "你是读者。", agy.tools(True, False), ["看", image, "。"]
+                None, "你是读者。", agy.tools(True), ["看", image, "。"]
             )
             reply, process = run(
                 [
@@ -124,6 +124,7 @@ class RunTest(unittest.TestCase):
         self.assertIn("excludeDefaultComponents: true", frontmatter)
         self.assertIn("  - view_file", frontmatter)
         self.assertIn("  - search_web", frontmatter)
+        self.assertIn("  - finish", frontmatter)
         self.assertEqual(body.strip(), "你是读者。")
         self.assertEqual(len(process.started["files"]), 1)
         staged = workspace / process.started["files"][0]
@@ -134,7 +135,12 @@ class RunTest(unittest.TestCase):
             (
                 "答",
                 1,
-                ({"conversation_id": "c1", "tools": ["view_file", "search_web"]},),
+                (
+                    {
+                        "conversation_id": "c1",
+                        "tools": ["view_file", "search_web", "finish"],
+                    },
+                ),
                 ["agy conversation c1"],
             ),
         )
@@ -142,7 +148,7 @@ class RunTest(unittest.TestCase):
     def test_a_continued_conversation_adds_the_run_s_directory_and_a_gone_one_stops_before_the_answer(
         self,
     ) -> None:
-        request = agy.Request("c0", "", agy.tools(False, False), ["问"])
+        request = agy.Request("c0", "", agy.tools(False), ["问"])
         _, process = run(
             [{"event": "init", "conversation_id": "c0"}, result(conversation_id="c0")],
             request,
@@ -166,7 +172,7 @@ class RunTest(unittest.TestCase):
         self,
     ) -> None:
         schema: dict[str, Any] = {"type": "object"}
-        request = agy.Request(None, "", agy.tools(False, True), ["问"], schema)
+        request = agy.Request(None, "", agy.tools(False), ["问"], schema)
         reply, process = run(
             [done("finish"), result(structured_output={"甲": 1})], request
         )
@@ -202,7 +208,7 @@ class RunTest(unittest.TestCase):
             text(5, "三。\n"),
             result(response="{}\n答案是三。\n", structured_output={}),
         ]
-        reply, _ = run(events, agy.Request("c1", "", agy.tools(True, True), ["问"]))
+        reply, _ = run(events, agy.Request("c1", "", agy.tools(True), ["问"]))
         self.assertEqual(reply.text, "答案是三。")
 
     def test_a_failed_run_is_made_again_unless_it_failed_before_the_turn_for_a_cause_other_than_the_account_check(
