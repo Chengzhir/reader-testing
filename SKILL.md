@@ -6,7 +6,7 @@ license: AGPL-3.0-or-later
 
 # reader-testing
 
-受控阅读按 `split`、`read`、`report` 与 `chat` 的顺序执行。执行受控阅读前先读 [references/reader-testing.md](references/reader-testing.md)；配置或排查接口时读 [references/configuration.md](references/configuration.md)；模型选型、补充规则搭配或处理拒答时读 [references/model-notes.md](references/model-notes.md)。
+受控阅读按 `split`、`read`、`report` 与 `chat` 的顺序执行。执行受控阅读前先读 [references/reader-testing.md](references/reader-testing.md)；配置或排查接口时读 [references/configuration.md](references/configuration.md)；模型选型、评估特定模型意见、补充规则搭配或处理拒答时读 [references/model-notes.md](references/model-notes.md)。
 
 ## 隐私与脱敏
 
